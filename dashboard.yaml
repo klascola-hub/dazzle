@@ -1,0 +1,119 @@
+# Dazzle Dashboard Configuration (hot-reloaded on save!)
+# Secrets can be placed in a sibling .env file and referenced via ${ENV_VAR}.
+
+server:
+  title: Dazzle
+  port: 8000
+  network_access: false  # Keep private on localhost by default
+  db_path: .dazzle/cache.db
+
+sources:
+  # Bidirectional Markdown checklist (point this at your OneDrive-synced TODO.md!)
+  work_todos:
+    type: todo_markdown
+    path: sample_data/TODO.md
+    watch: true
+
+  # Folder of project status Markdown files (updated by you or an AI from emails/notes)
+  projects:
+    type: markdown_file
+    path: sample_data/projects
+    watch: true
+
+  # Local or mounted shared-drive CSV / Excel / JSON file
+  service_metrics:
+    type: file
+    path: sample_data/metrics.csv
+    watch: true
+
+  # Custom Python data source plugin (see plugins/example_chart.py)
+  watchlist:
+    type: python
+    module: plugins/example_chart.py:fetch_watchlist
+    interval: 5m
+
+  # --- Uncomment & customize examples below ---
+  #
+  # open_tickets_sql:
+  #   type: sql
+  #   connection: ${WORK_DB_URL:-sqlite:///sample_data/demo.db}
+  #   query: "SELECT date, count FROM tickets ORDER BY date"
+  #   interval: 15m
+  #   record_history: true
+  #
+  # tech_news:
+  #   type: rss
+  #   url: "https://hnrss.org/frontpage"
+  #   limit: 15
+  #   interval: 30m
+
+tabs:
+  - name: Overview
+    grid: { rows: 2, cols: 2 }
+    panels:
+      - title: Work To-Do
+        source: work_todos
+        visual:
+          type: checklist
+
+      - title: Monitored Projects
+        source: projects
+        visual:
+          type: markdown_card
+          collapsible: true
+
+      - title: Ticket Volume Trend
+        source: service_metrics
+        visual:
+          type: chart
+          chart_type: line
+          x: date
+          y: [open_tickets, resolved_tickets]
+          y_title: Tickets
+          thresholds:
+            warn: 25
+            alert: 35
+
+      - title: Open Tickets
+        source: service_metrics
+        transform: plugins/example_chart.py:latest_open_tickets
+        visual:
+          type: kpi
+          value_field: value
+          label: Current Open Tickets
+          thresholds:
+            warn: 25
+            alert: 35
+
+  - name: Markets & Plugins
+    grid: { rows: 2, cols: 2 }
+    panels:
+      - title: Watchlist Movers (Custom Python Plotly)
+        source: watchlist
+        visual:
+          type: chart
+          python_chart: plugins/example_chart.py:build_watchlist_chart
+
+      - title: Watchlist Table
+        source: watchlist
+        visual:
+          type: table
+
+      - title: Latency Trend (Area Chart)
+        source: service_metrics
+        visual:
+          type: chart
+          chart_type: area
+          x: date
+          y: avg_latency_ms
+          y_title: ms
+
+      - title: Quick Notes (Custom HTML Panel)
+        visual:
+          type: html
+          html: |
+            <div style="line-height:1.6; color:#cbd5e1;">
+              <h4 style="margin:0 0 8px; color:#38bdf8;">Edit without rebuilding</h4>
+              <p style="margin:0 0 8px;">Save changes to <code>dashboard.yaml</code>, <code>sample_data/TODO.md</code>, or <code>plugins/example_chart.py</code> and watch this screen update automatically.</p>
+              <p style="margin:0; color:#94a3b8;">Inspect raw cached data anytime at <a href="/api/sources" target="_blank" style="color:#38bdf8;">/api/sources</a>.</p>
+            </div>

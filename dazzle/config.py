@@ -1,0 +1,213 @@
+"""YAML configuration loader, environment variable expansion, and Pydantic schemas."""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+_DURATION_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
+_DURATION_MULTIPLIERS = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def parse_duration(value: str | int | float | None) -> float | None:
+    """Parse a human duration like '30s', '5m', '1h', or numeric seconds."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if value <= 0:
+            raise ValueError(f"Interval must be positive, got {value}")
+        return float(value)
+    match = _DURATION_PATTERN.match(str(value))
+    if not match:
+        raise ValueError(f"Invalid duration '{value}'. Use formats like '30s', '5m', '1h'.")
+    amount = float(match.group(1))
+    unit = match.group(2).lower()
+    if amount <= 0:
+        raise ValueError(f"Interval must be positive, got '{value}'")
+    return amount * _DURATION_MULTIPLIERS[unit]
+
+
+def expand_env_vars(value: Any) -> Any:
+    """Recursively expand ${VAR} and ${VAR:-default} placeholders in loaded YAML."""
+    if isinstance(value, str):
+        def _replace(match: re.Match[str]) -> str:
+            var_name = match.group(1)
+            default = match.group(2)
+            env_val = os.environ.get(var_name)
+            if env_val is not None:
+                return env_val
+            return default if default is not None else match.group(0)
+
+        return _ENV_PATTERN.sub(_replace, value)
+    if isinstance(value, list):
+        return [expand_env_vars(item) for item in value]
+    if isinstance(value, dict):
+        return {k: expand_env_vars(v) for k, v in value.items()}
+    return value
+
+
+def resolve_path(raw_path: str | Path, base_dir: Path) -> Path:
+    """Resolve ~ and relative paths consistently across Linux and Windows."""
+    expanded = Path(os.path.expandvars(str(raw_path))).expanduser()
+    if expanded.is_absolute():
+        return expanded
+    return (base_dir / expanded).resolve()
+
+
+class ServerConfig(BaseModel):
+    title: str = "Dazzle"
+    host: str = "127.0.0.1"
+    port: int = 8000
+    network_access: bool = False
+    db_path: str = ".dazzle/cache.db"
+
+    @property
+    def effective_host(self) -> str:
+        return "0.0.0.0" if self.network_access else self.host
+
+
+class SourceConfig(BaseModel):
+    """Configuration for a single data source. Extra keys are passed to the connector."""
+
+    model_config = ConfigDict(extra="allow")
+
+    type: str
+    interval: str | int | float | None = None
+    watch: bool = False
+    record_history: bool = False
+    history_limit: int = 500
+    transform: str | None = None
+    stale_after: str | int | float | None = None
+
+    @property
+    def interval_seconds(self) -> float | None:
+        return parse_duration(self.interval)
+
+    @property
+    def stale_after_seconds(self) -> float | None:
+        if self.stale_after is not None:
+            return parse_duration(self.stale_after)
+        interval = self.interval_seconds
+        return interval * 2.5 if interval is not None else None
+
+    def extra_params(self) -> dict[str, Any]:
+        return dict(self.model_extra or {})
+
+
+class ThresholdConfig(BaseModel):
+    warn: float | None = None
+    alert: float | None = None
+    direction: Literal["above", "below"] = "above"
+
+    def evaluate(self, value: float | int | None) -> Literal["normal", "warn", "alert"]:
+        if value is None:
+            return "normal"
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return "normal"
+        if self.direction == "above":
+            if self.alert is not None and num >= self.alert:
+                return "alert"
+            if self.warn is not None and num >= self.warn:
+                return "warn"
+        else:
+            if self.alert is not None and num <= self.alert:
+                return "alert"
+            if self.warn is not None and num <= self.warn:
+                return "warn"
+        return "normal"
+
+
+class VisualConfig(BaseModel):
+    """Configuration for how a panel visualizes its data source."""
+
+    model_config = ConfigDict(extra="allow")
+
+    type: Literal["chart", "kpi", "table", "checklist", "markdown_card", "html"]
+    # Chart options
+    chart_type: Literal["line", "bar", "area", "scatter", "sparkline"] = "line"
+    x: str | None = None
+    y: str | list[str] | None = None
+    color: str | None = None
+    use_history: bool = False
+    python_chart: str | None = None
+    x_title: str | None = None
+    y_title: str | None = None
+    # KPI options
+    value_field: str | None = None
+    label: str | None = None
+    prefix: str = ""
+    suffix: str = ""
+    decimals: int | None = None
+    thresholds: ThresholdConfig | None = None
+    # Table options
+    columns: list[str] | None = None
+    max_rows: int = 200
+    # Markdown options
+    collapsible: bool = True
+    # HTML / iframe options
+    iframe_url: str | None = None
+    html: str | None = None
+
+
+class PanelConfig(BaseModel):
+    id: str | None = None
+    title: str
+    source: str | None = None
+    visual: VisualConfig
+    col_span: int = Field(default=1, ge=1)
+    row_span: int = Field(default=1, ge=1)
+    transform: str | None = None
+
+
+class GridConfig(BaseModel):
+    rows: int = Field(default=2, ge=1, le=6)
+    cols: int = Field(default=2, ge=1, le=6)
+
+
+class TabConfig(BaseModel):
+    name: str
+    grid: GridConfig = Field(default_factory=GridConfig)
+    panels: list[PanelConfig] = Field(default_factory=list)
+
+
+class DashboardConfig(BaseModel):
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    sources: dict[str, SourceConfig] = Field(default_factory=dict)
+    tabs: list[TabConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _finalize_panels(self) -> "DashboardConfig":
+        for tab_idx, tab in enumerate(self.tabs):
+            for panel_idx, panel in enumerate(tab.panels):
+                if not panel.id:
+                    slug = re.sub(r"[^a-z0-9]+", "_", panel.title.lower()).strip("_") or "panel"
+                    panel.id = f"t{tab_idx}_p{panel_idx}_{slug}"
+                if panel.source and panel.source not in self.sources:
+                    raise ValueError(
+                        f"Panel '{panel.title}' references unknown source '{panel.source}'."
+                    )
+        return self
+
+
+def load_config(config_path: str | Path) -> tuple[DashboardConfig, Path]:
+    """Load dashboard.yaml (and sibling .env if present) into a validated DashboardConfig."""
+    path = Path(config_path).expanduser().resolve()
+    base_dir = path.parent
+    env_file = base_dir / ".env"
+    if env_file.exists():
+        load_dotenv(env_file, override=False)
+
+    raw_text = path.read_text(encoding="utf-8")
+    raw_data = yaml.safe_load(raw_text) or {}
+    expanded = expand_env_vars(raw_data)
+    config = DashboardConfig.model_validate(expanded)
+    return config, base_dir

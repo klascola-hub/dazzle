@@ -1,0 +1,479 @@
+"""Background scheduler, file watcher, transform pipeline, and panel renderer."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from watchdog.events import FileSystemEvent, FileSystemEventHandler
+from watchdog.observers import Observer
+
+from dazzle.charts import build_plotly_figure
+from dazzle.config import DashboardConfig, PanelConfig, SourceConfig, load_config, resolve_path
+from dazzle.models import SourcePayload, SourceState
+from dazzle.sources import fetch_source, get_watched_paths, mutate_source
+from dazzle.sources.script import coerce_to_payload, load_python_callable
+from dazzle.store import DashboardStore
+
+logger = logging.getLogger("dazzle")
+
+
+class _ChangeHandler(FileSystemEventHandler):
+    """Debounced watchdog handler that forwards file changes onto the asyncio loop."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, callback: Callable[[Path], Awaitable[None]]) -> None:
+        self._loop = loop
+        self._callback = callback
+        self._last_seen: dict[str, float] = {}
+
+    def _dispatch(self, raw_path: str | bytes) -> None:
+        path = Path(raw_path.decode() if isinstance(raw_path, bytes) else raw_path).resolve()
+        now = time.monotonic()
+        key = str(path)
+        if now - self._last_seen.get(key, 0.0) < 0.25:
+            return
+        self._last_seen[key] = now
+        if self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self._callback(path), self._loop)
+
+    def on_modified(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            self._dispatch(event.src_path)
+
+    def on_created(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            self._dispatch(event.src_path)
+
+    def on_moved(self, event: FileSystemEvent) -> None:
+        if not event.is_directory and getattr(event, "dest_path", None):
+            self._dispatch(event.dest_path)
+
+
+class DashboardEngine:
+    """Coordinates config hot-reload, background polling, file watching, and panel rendering."""
+
+    def __init__(self, config_path: str | Path) -> None:
+        self.config_path = Path(config_path).expanduser().resolve()
+        self.config, self.base_dir = load_config(self.config_path)
+        db_file = resolve_path(self.config.server.db_path, self.base_dir)
+        self.store = DashboardStore(db_file)
+        self.config_error: str | None = None
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._observer: Observer | None = None
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._source_locks: dict[str, asyncio.Lock] = {}
+        self._watched_sources: dict[Path, set[str]] = {}
+        self._watched_plugin_files: set[Path] = set()
+
+    # --- Lifecycle -----------------------------------------------------------------
+
+    async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._start_schedulers()
+        self._start_watcher()
+
+    async def stop(self) -> None:
+        for queue in list(self._subscribers):
+            try:
+                queue.put_nowait(None)  # type: ignore[arg-type]
+            except asyncio.QueueFull:
+                pass
+        await self._stop_schedulers()
+        self._stop_watcher()
+        self.store.close()
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+        self._subscribers.add(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        self._subscribers.discard(queue)
+
+    async def broadcast(self, event: dict[str, Any]) -> None:
+        for queue in list(self._subscribers):
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+
+    # --- Scheduling & File Watching ------------------------------------------------
+
+    def _start_schedulers(self) -> None:
+        for source_id, source_cfg in self.config.sources.items():
+            self._source_locks.setdefault(source_id, asyncio.Lock())
+            task = asyncio.create_task(
+                self._source_loop(source_id, source_cfg),
+                name=f"dazzle-source-{source_id}",
+            )
+            self._tasks.append(task)
+
+    async def _stop_schedulers(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+    async def _source_loop(self, source_id: str, source_cfg: SourceConfig) -> None:
+        await self.refresh_source(source_id)
+        interval = source_cfg.interval_seconds
+        if not interval:
+            return
+        while True:
+            await asyncio.sleep(interval)
+            await self.refresh_source(source_id)
+
+    def _start_watcher(self) -> None:
+        if self._loop is None:
+            return
+        self._watched_sources.clear()
+        self._watched_plugin_files.clear()
+
+        watch_dirs: set[Path] = {self.config_path.parent}
+
+        for source_id, source_cfg in self.config.sources.items():
+            for target in get_watched_paths(source_cfg, self.base_dir):
+                self._watched_sources.setdefault(target, set()).add(source_id)
+                watch_dirs.add(target if target.is_dir() else target.parent)
+            if source_cfg.transform and ":" in source_cfg.transform:
+                p = resolve_path(source_cfg.transform.rsplit(":", 1)[0], self.base_dir)
+                self._watched_plugin_files.add(p)
+                watch_dirs.add(p.parent)
+
+        for tab in self.config.tabs:
+            for panel in tab.panels:
+                if panel.transform and ":" in panel.transform:
+                    p = resolve_path(panel.transform.rsplit(":", 1)[0], self.base_dir)
+                    self._watched_plugin_files.add(p)
+                    watch_dirs.add(p.parent)
+                if panel.visual.python_chart and ":" in panel.visual.python_chart:
+                    p = resolve_path(panel.visual.python_chart.rsplit(":", 1)[0], self.base_dir)
+                    self._watched_plugin_files.add(p)
+                    watch_dirs.add(p.parent)
+
+        handler = _ChangeHandler(self._loop, self._handle_file_change)
+        observer = Observer()
+        for directory in watch_dirs:
+            if directory.exists() and directory.is_dir():
+                observer.schedule(handler, str(directory), recursive=False)
+        observer.daemon = True
+        observer.start()
+        self._observer = observer
+
+    def _stop_watcher(self) -> None:
+        if self._observer is not None:
+            self._observer.stop()
+            self._observer.join(timeout=2)
+            self._observer = None
+
+    async def _handle_file_change(self, changed_path: Path) -> None:
+        if changed_path == self.config_path:
+            await self.reload_config()
+            return
+
+        if changed_path in self._watched_plugin_files:
+            await self.broadcast({"type": "dashboard_reloaded"})
+            return
+
+        matched_sources: set[str] = set()
+        for target, source_ids in self._watched_sources.items():
+            if changed_path == target or (target.is_dir() and changed_path.parent == target):
+                matched_sources.update(source_ids)
+
+        for source_id in matched_sources:
+            await self.refresh_source(source_id)
+
+    async def reload_config(self) -> bool:
+        """Hot-reload dashboard.yaml; keep previous valid config running if YAML has an error."""
+        try:
+            new_config, new_base = load_config(self.config_path)
+        except Exception as exc:  # noqa: BLE001
+            self.config_error = str(exc)
+            logger.warning("Config reload failed: %s", exc)
+            await self.broadcast({"type": "config_error", "error": self.config_error})
+            return False
+
+        self.config_error = None
+        await self._stop_schedulers()
+        self._stop_watcher()
+        self.config = new_config
+        self.base_dir = new_base
+        self._start_schedulers()
+        self._start_watcher()
+        await self.broadcast({"type": "dashboard_reloaded"})
+        return True
+
+    # --- Source Execution & Mutations ----------------------------------------------
+
+    def _apply_transform(self, payload: SourcePayload, transform_spec: str | None) -> SourcePayload:
+        if not transform_spec:
+            return payload
+        fn = load_python_callable(transform_spec, self.base_dir)
+        transformed = fn(payload.data, payload.meta)
+        return coerce_to_payload(transformed, payload.meta)
+
+    async def refresh_source(self, source_id: str) -> SourceState:
+        source_cfg = self.config.sources.get(source_id)
+        if source_cfg is None:
+            raise KeyError(f"Unknown source '{source_id}'")
+
+        lock = self._source_locks.setdefault(source_id, asyncio.Lock())
+        async with lock:
+            try:
+                payload = await asyncio.to_thread(fetch_source, source_cfg, self.base_dir)
+                if source_cfg.transform:
+                    payload = await asyncio.to_thread(
+                        self._apply_transform, payload, source_cfg.transform
+                    )
+                state = self.store.save_success(
+                    source_id,
+                    payload,
+                    record_history=source_cfg.record_history,
+                    history_limit=source_cfg.history_limit,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Source '%s' failed: %s", source_id, exc)
+                state = self.store.save_error(source_id, str(exc))
+
+        await self.broadcast({"type": "source_updated", "source_id": source_id})
+        return state
+
+    async def refresh_all(self) -> None:
+        await asyncio.gather(*(self.refresh_source(sid) for sid in self.config.sources))
+
+    async def apply_source_action(
+        self,
+        source_id: str,
+        action: str,
+        action_payload: dict[str, Any],
+    ) -> SourceState:
+        source_cfg = self.config.sources.get(source_id)
+        if source_cfg is None:
+            raise KeyError(f"Unknown source '{source_id}'")
+
+        lock = self._source_locks.setdefault(source_id, asyncio.Lock())
+        async with lock:
+            updated_payload = await asyncio.to_thread(
+                mutate_source, source_cfg, action, action_payload, self.base_dir
+            )
+            state = self.store.save_success(
+                source_id,
+                updated_payload,
+                record_history=source_cfg.record_history,
+                history_limit=source_cfg.history_limit,
+            )
+
+        await self.broadcast({"type": "source_updated", "source_id": source_id})
+        return state
+
+    # --- Panel Rendering -----------------------------------------------------------
+
+    def _compute_freshness_status(self, source_id: str, state: SourceState | None) -> str:
+        if state is None:
+            return "pending"
+        if state.status in {"error", "stale", "pending"}:
+            return state.status
+        source_cfg = self.config.sources.get(source_id)
+        stale_after = source_cfg.stale_after_seconds if source_cfg else None
+        if stale_after and state.last_updated:
+            try:
+                updated_dt = datetime.fromisoformat(state.last_updated)
+                age = (datetime.now(timezone.utc) - updated_dt).total_seconds()
+                if age > stale_after:
+                    return "stale"
+            except ValueError:
+                pass
+        return "ok"
+
+    def _extract_numeric_value(self, data: Any, field: str | None) -> Any:
+        if isinstance(data, dict):
+            if field and field in data:
+                return data[field]
+            for val in data.values():
+                if isinstance(val, (int, float)):
+                    return val
+            return next(iter(data.values()), None)
+        if isinstance(data, list) and data:
+            last = data[-1]
+            if isinstance(last, dict):
+                return self._extract_numeric_value(last, field)
+            return last
+        return data
+
+    def render_panel(self, panel: PanelConfig) -> dict[str, Any]:
+        """Build the complete JSON view model for one dashboard panel."""
+        visual = panel.visual
+        base_panel: dict[str, Any] = {
+            "id": panel.id,
+            "title": panel.title,
+            "source": panel.source,
+            "col_span": panel.col_span,
+            "row_span": panel.row_span,
+            "visual_type": visual.type,
+            "visual": visual.model_dump(),
+            "status": "ok",
+            "alert_level": "normal",
+            "error": None,
+            "last_updated": None,
+            "data": None,
+            "figure": None,
+            "kpi": None,
+        }
+
+        # Static HTML / iframe panel without a data source
+        if not panel.source:
+            if visual.type == "html":
+                base_panel["data"] = {
+                    "html": visual.html or "",
+                    "iframe_url": visual.iframe_url,
+                }
+            return base_panel
+
+        state = self.store.get_state(panel.source)
+        base_panel["status"] = self._compute_freshness_status(panel.source, state)
+        base_panel["error"] = state.error if state else None
+        base_panel["last_updated"] = state.last_updated if state else None
+
+        if state is None or state.payload is None:
+            return base_panel
+
+        payload = state.payload
+        if panel.transform:
+            try:
+                payload = self._apply_transform(payload, panel.transform)
+            except Exception as exc:  # noqa: BLE001
+                base_panel["status"] = "error"
+                base_panel["error"] = f"Transform error: {exc}"
+                return base_panel
+
+        source_cfg = self.config.sources.get(panel.source)
+        use_history = (
+            visual.use_history
+            or visual.x == "recorded_at"
+            or (
+                visual.type == "chart"
+                and source_cfg is not None
+                and source_cfg.record_history
+                and not isinstance(payload.data, list)
+            )
+            or (
+                visual.type == "chart"
+                and source_cfg is not None
+                and source_cfg.record_history
+                and isinstance(payload.data, list)
+                and len(payload.data) == 1
+            )
+        )
+
+        if visual.type == "chart":
+            chart_data = (
+                self.store.get_history(panel.source)
+                if use_history
+                else payload.data
+            )
+            try:
+                base_panel["figure"] = build_plotly_figure(chart_data, visual, self.base_dir)
+            except Exception as exc:  # noqa: BLE001
+                base_panel["status"] = "error"
+                base_panel["error"] = f"Chart error: {exc}"
+            if visual.thresholds:
+                y_field = visual.y[0] if isinstance(visual.y, list) and visual.y else visual.y
+                latest_val = self._extract_numeric_value(chart_data, y_field)
+                base_panel["alert_level"] = visual.thresholds.evaluate(latest_val)
+
+        elif visual.type == "kpi":
+            value = self._extract_numeric_value(payload.data, visual.value_field)
+            delta = None
+            sparkline_points: list[float] = []
+            if source_cfg and source_cfg.record_history:
+                history = self.store.get_history(panel.source, limit=30)
+                numeric_series: list[float] = []
+                for pt in history:
+                    val = self._extract_numeric_value(pt, visual.value_field)
+                    try:
+                        numeric_series.append(float(val))
+                    except (TypeError, ValueError):
+                        pass
+                sparkline_points = numeric_series
+                if len(numeric_series) >= 2:
+                    delta = round(numeric_series[-1] - numeric_series[-2], 4)
+            elif isinstance(payload.data, dict) and "delta" in payload.data:
+                delta = payload.data.get("delta")
+
+            alert_level = visual.thresholds.evaluate(value) if visual.thresholds else "normal"
+            base_panel["alert_level"] = alert_level
+            base_panel["kpi"] = {
+                "value": value,
+                "label": visual.label or panel.title,
+                "prefix": visual.prefix,
+                "suffix": visual.suffix,
+                "decimals": visual.decimals,
+                "delta": delta,
+                "sparkline": sparkline_points,
+                "meta": payload.meta,
+            }
+
+        elif visual.type == "table":
+            rows = payload.data if isinstance(payload.data, list) else [payload.data]
+            rows = [r if isinstance(r, dict) else {"value": r} for r in rows][: visual.max_rows]
+            columns = visual.columns or (list(rows[0].keys()) if rows else [])
+            base_panel["data"] = {"columns": columns, "rows": rows}
+
+        elif visual.type == "checklist":
+            base_panel["data"] = {
+                "items": payload.data if isinstance(payload.data, list) else [],
+                "meta": payload.meta,
+            }
+
+        elif visual.type == "markdown_card":
+            if isinstance(payload.data, dict) and "documents" in payload.data:
+                docs = payload.data["documents"]
+            else:
+                docs = [
+                    {
+                        "name": panel.title,
+                        "frontmatter": {},
+                        "markdown": str(payload.data),
+                        "html": f"<pre>{payload.data}</pre>",
+                        "sections": [{"title": None, "html": f"<pre>{payload.data}</pre>"}],
+                    }
+                ]
+            base_panel["data"] = {"documents": docs, "collapsible": visual.collapsible}
+
+        elif visual.type == "html":
+            base_panel["data"] = {
+                "html": payload.data if isinstance(payload.data, str) else str(payload.data),
+                "iframe_url": visual.iframe_url,
+            }
+
+        return base_panel
+
+    def build_dashboard_snapshot(self) -> dict[str, Any]:
+        """Return the complete rendered state of all tabs and panels for the UI."""
+        tabs = []
+        for tab in self.config.tabs:
+            tabs.append(
+                {
+                    "name": tab.name,
+                    "grid": tab.grid.model_dump(),
+                    "panels": [self.render_panel(panel) for panel in tab.panels],
+                }
+            )
+        return {
+            "title": self.config.server.title,
+            "config_path": str(self.config_path),
+            "config_error": self.config_error,
+            "tabs": tabs,
+        }

@@ -1,0 +1,40 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets & credentials (never push to GitHub)
+.env
+.env.*
+!.env.example
+credentials.json
+token.json
+*client_secret*.json
+
+# Dazzle local runtime cache & SQLite files
+.dazzle/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Machine-specific local dashboard overrides
+dashboard.local.yaml
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
