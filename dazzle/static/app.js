@@ -4,6 +4,8 @@
     activeTab: 0,
     tableState: {}, // panelId -> { query, sortCol, sortDir }
     todoFilter: {}, // panelId -> 'all' | 'open' | 'done'
+    agentState: {}, // panelId -> { selectedId, view, statusData, sessionDetail, externalItem }
+    agentHooks: {}, // panelId -> { onEvent, onSessionsUpdated }
     resizeObservers: [],
     ws: null,
     fetchTimer: null,
@@ -16,6 +18,7 @@
     banner: document.getElementById("config-banner"),
     conn: document.getElementById("conn-indicator"),
     refreshAll: document.getElementById("refresh-all-btn"),
+    logoutBtn: document.getElementById("logout-btn"),
   };
 
   function escapeHtml(text) {
@@ -51,6 +54,10 @@
   async function loadDashboard() {
     try {
       const resp = await fetch("/api/dashboard");
+      if (resp.status === 401) {
+        location.href = "/login";
+        return;
+      }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       state.snapshot = await resp.json();
       render();
@@ -74,7 +81,20 @@
       els.conn.querySelector(".conn-label").textContent = "Live";
     };
 
-    ws.onmessage = () => {
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === "agent_event") {
+          Object.values(state.agentHooks).forEach((h) => h.onEvent?.(msg.session_id, msg.event));
+          return;
+        }
+        if (msg.type === "agent_sessions_updated") {
+          Object.values(state.agentHooks).forEach((h) => h.onSessionsUpdated?.());
+          return;
+        }
+      } catch (_err) {
+        // Fallback to full dashboard refresh
+      }
       scheduleLoad();
     };
 
@@ -96,6 +116,9 @@
 
     document.title = snap.title || "Dazzle";
     els.title.textContent = snap.title || "Dazzle";
+    if (els.logoutBtn) {
+      els.logoutBtn.classList.toggle("hidden", !snap.auth_enabled);
+    }
 
     if (snap.config_error) {
       els.banner.textContent = `Config error (showing last valid config): ${snap.config_error}`;
@@ -138,6 +161,7 @@
 
   function renderActiveTab(tab) {
     clearResizeObservers();
+    state.agentHooks = {};
     els.grid.innerHTML = "";
     if (!tab) {
       els.grid.innerHTML = `<div class="empty-state">No tabs configured in dashboard.yaml.</div>`;
@@ -160,7 +184,13 @@
       card.appendChild(buildPanelHeader(panel));
 
       const body = document.createElement("div");
-      body.className = `panel-body${panel.visual_type === "chart" ? " chart-body" : ""}`;
+      const extraBodyClass =
+        panel.visual_type === "chart"
+          ? " chart-body"
+          : panel.visual_type === "agent"
+          ? " agent-body"
+          : "";
+      body.className = `panel-body${extraBodyClass}`;
       card.appendChild(body);
 
       els.grid.appendChild(card);
@@ -256,6 +286,9 @@
         break;
       case "html":
         renderHtmlPanel(panel, body);
+        break;
+      case "agent":
+        renderAgentPanel(panel, body);
         break;
       default:
         body.innerHTML = `<div class="empty-state">Unsupported visual type: ${escapeHtml(panel.visual_type)}</div>`;
@@ -550,7 +583,11 @@
       cb.checked = Boolean(item.done);
       cb.disabled = !editable;
       cb.addEventListener("change", () => {
-        sendSourceAction(panel.source, "toggle", { line_no: item.line_no });
+        sendSourceAction(panel.source, "toggle", {
+          id: item.id,
+          line_no: item.line_no,
+          done: cb.checked,
+        });
       });
       row.appendChild(cb);
 
@@ -579,7 +616,10 @@
         del.title = "Delete task";
         del.textContent = "✕";
         del.addEventListener("click", () => {
-          sendSourceAction(panel.source, "delete", { line_no: item.line_no });
+          sendSourceAction(panel.source, "delete", {
+            id: item.id,
+            line_no: item.line_no,
+          });
         });
         row.appendChild(del);
       }
@@ -675,11 +715,581 @@
     body.innerHTML = data.html || `<div class="empty-state">Empty HTML panel.</div>`;
   }
 
+  function buildAgentEventEl(ev) {
+    const item = document.createElement("div");
+    item.className = `agent-ev agent-ev-${ev.kind || "assistant"}`;
+
+    if (ev.kind === "tool_call") {
+      const details = document.createElement("details");
+      details.className = "agent-tool";
+      const summary = document.createElement("summary");
+      summary.textContent = `Tool: ${ev.name || "tool"}`;
+      const pre = document.createElement("pre");
+      pre.textContent =
+        typeof ev.args === "string" ? ev.args : JSON.stringify(ev.args ?? {}, null, 2);
+      details.append(summary, pre);
+      item.appendChild(details);
+      return item;
+    }
+
+    if (ev.kind === "tool_result") {
+      const details = document.createElement("details");
+      details.className = "agent-tool agent-tool-result";
+      const summary = document.createElement("summary");
+      summary.textContent = `Result: ${ev.name || "tool"}`;
+      const pre = document.createElement("pre");
+      pre.textContent = ev.text || "";
+      details.append(summary, pre);
+      item.appendChild(details);
+      return item;
+    }
+
+    if (ev.kind === "thought") {
+      const details = document.createElement("details");
+      details.className = "agent-thought";
+      const summary = document.createElement("summary");
+      summary.textContent = "Reasoning";
+      const pre = document.createElement("pre");
+      pre.textContent = ev.text || "";
+      details.append(summary, pre);
+      item.appendChild(details);
+      return item;
+    }
+
+    const labelMap = {
+      user: "You",
+      assistant: "Agent",
+      result: "Result",
+      attention: "Attention Needed",
+      error: "Error",
+      system: "System",
+    };
+    const head = document.createElement("div");
+    head.className = "agent-ev-head";
+    head.textContent = labelMap[ev.kind] || ev.kind || "Agent";
+
+    const content = document.createElement("div");
+    content.className = "agent-ev-text";
+    content.textContent = ev.text || "";
+    item.append(head, content);
+    return item;
+  }
+
+  function renderAgentPanel(panel, body) {
+    const cfg = panel.data || {};
+    const aState = (state.agentState[panel.id] ||= {
+      view: "new", // "new" | "session" | "external"
+      selectedId: null,
+      statusData: null,
+      sessionDetail: null,
+      externalItem: null,
+      provider: cfg.default_provider || "auto",
+      cwd: cfg.default_cwd || "",
+      mode: cfg.default_mode || "accept-edits",
+      model: cfg.default_model || "",
+    });
+
+    const root = document.createElement("div");
+    root.className = "agent-workspace";
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "agent-toolbar";
+    const statusPill = document.createElement("span");
+    statusPill.className = "badge";
+    const toolbarActions = document.createElement("div");
+    toolbarActions.className = "agent-toolbar-actions";
+
+    const newBtn = document.createElement("button");
+    newBtn.className = "agent-btn agent-btn-primary";
+    newBtn.textContent = "+ New Session";
+    newBtn.addEventListener("click", () => {
+      aState.view = "new";
+      aState.selectedId = null;
+      aState.externalItem = null;
+      drawMain();
+      drawSidebar();
+    });
+
+    const syncBtn = document.createElement("button");
+    syncBtn.className = "agent-btn";
+    syncBtn.title = "Refresh agent sessions";
+    syncBtn.textContent = "↻";
+    syncBtn.addEventListener("click", () => fetchStatus());
+
+    toolbarActions.append(newBtn, syncBtn);
+    toolbar.append(statusPill, toolbarActions);
+
+    const split = document.createElement("div");
+    split.className = "agent-split";
+
+    const sidebar = document.createElement("aside");
+    sidebar.className = "agent-sidebar";
+
+    const main = document.createElement("div");
+    main.className = "agent-main";
+
+    split.append(sidebar, main);
+    root.append(toolbar, split);
+    body.appendChild(root);
+
+    let streamContainer = null;
+
+    function getProviders() {
+      return aState.statusData?.providers || cfg.providers || {
+        agy: { label: "Antigravity (agy)", available: Boolean(cfg.available) },
+        codex: { label: "OpenAI Codex (codex)", available: false },
+      };
+    }
+
+    function getEffectiveProvider() {
+      const providers = getProviders();
+      if (aState.provider && aState.provider !== "auto" && providers[aState.provider]?.available) {
+        return aState.provider;
+      }
+      if (providers.agy?.available) return "agy";
+      if (providers.codex?.available) return "codex";
+      return aState.provider && aState.provider !== "auto" ? aState.provider : "agy";
+    }
+
+    function updateStatusPill() {
+      const providers = getProviders();
+      const ready = Object.entries(providers)
+        .filter(([, info]) => info.available)
+        .map(([key]) => key);
+      const attn = aState.statusData?.attention_count || 0;
+      if (ready.length > 0) {
+        statusPill.className = `badge ${attn > 0 ? "badge-warn" : "badge-ok"}`;
+        statusPill.textContent =
+          attn > 0 ? `${ready.join(" · ")} Ready · ${attn} Needs Input` : `${ready.join(" · ")} Ready`;
+      } else {
+        statusPill.className = "badge badge-stale";
+        statusPill.textContent = "No Agent CLI Installed";
+      }
+    }
+
+    function drawSidebar() {
+      sidebar.innerHTML = "";
+      const managed = aState.statusData?.managed_sessions || [];
+      const external = cfg.show_external_sessions === false ? [] : aState.statusData?.external_sessions || [];
+
+      const mHead = document.createElement("div");
+      mHead.className = "agent-sec-title";
+      mHead.textContent = `Active Sessions (${managed.length})`;
+      sidebar.appendChild(mHead);
+
+      if (!managed.length) {
+        const empty = document.createElement("div");
+        empty.className = "agent-empty-mini";
+        empty.textContent = "No sessions launched yet.";
+        sidebar.appendChild(empty);
+      } else {
+        managed.forEach((sess) => {
+          const btn = document.createElement("button");
+          btn.className = `agent-session-item${
+            aState.view === "session" && aState.selectedId === sess.id ? " active" : ""
+          }`;
+          const dotCls =
+            sess.status === "running"
+              ? "running"
+              : sess.needs_attention || sess.status === "waiting_input"
+              ? "attention"
+              : sess.status === "error"
+              ? "error"
+              : "idle";
+          btn.innerHTML = `
+            <span class="agent-dot ${dotCls}"></span>
+            <span class="agent-session-meta">
+              <span class="agent-session-title">${escapeHtml(sess.title)}</span>
+              <span class="agent-session-sub"><span class="agent-provider-tag agent-provider-${escapeHtml(
+                sess.provider || "agy"
+              )}">${escapeHtml(sess.provider || "agy")}</span> ${escapeHtml(sess.status)}${
+            sess.needs_attention ? " · input" : ""
+          }</span>
+            </span>
+          `;
+          btn.addEventListener("click", () => openManagedSession(sess.id));
+          sidebar.appendChild(btn);
+        });
+      }
+
+      if (cfg.show_external_sessions !== false) {
+        const eHead = document.createElement("div");
+        eHead.className = "agent-sec-title";
+        eHead.textContent = `Local Terminal Sessions (${external.length})`;
+        sidebar.appendChild(eHead);
+
+        if (!external.length) {
+          const empty = document.createElement("div");
+          empty.className = "agent-empty-mini";
+          empty.textContent = "None detected.";
+          sidebar.appendChild(empty);
+        } else {
+          external.forEach((ext) => {
+            const btn = document.createElement("button");
+            btn.className = `agent-session-item${
+              aState.view === "external" && aState.selectedId === ext.id ? " active" : ""
+            }`;
+            const dotCls =
+              ext.status === "running"
+                ? "running"
+                : ext.needs_attention || ext.status === "waiting_input"
+                ? "attention"
+                : "idle";
+            btn.innerHTML = `
+              <span class="agent-dot ${dotCls}"></span>
+              <span class="agent-session-meta">
+                <span class="agent-session-title">${escapeHtml(ext.title)}</span>
+                <span class="agent-session-sub"><span class="agent-provider-tag agent-provider-${escapeHtml(
+                  ext.provider || "agy"
+                )}">${escapeHtml(ext.provider || "agy")}</span> ${escapeHtml(
+                  ext.needs_attention ? "waiting for input" : ext.status
+                )}</span>
+              </span>
+            `;
+            btn.addEventListener("click", () => {
+              aState.view = "external";
+              aState.selectedId = ext.id;
+              aState.externalItem = ext;
+              drawSidebar();
+              drawMain();
+            });
+            sidebar.appendChild(btn);
+          });
+        }
+      }
+    }
+
+    function drawMain() {
+      main.innerHTML = "";
+      streamContainer = null;
+      const providers = getProviders();
+      const anyAvailable = Object.values(providers).some((p) => p.available);
+
+      if (aState.view === "session" && aState.sessionDetail) {
+        const sess = aState.sessionDetail;
+        const sessProvider = sess.provider || "agy";
+        const providerAvailable = Boolean(providers[sessProvider]?.available);
+
+        const head = document.createElement("div");
+        head.className = "agent-detail-head";
+        head.innerHTML = `
+          <div>
+            <div class="agent-detail-title"><span class="agent-provider-tag agent-provider-${escapeHtml(
+              sessProvider
+            )}">${escapeHtml(sessProvider)}</span> ${escapeHtml(sess.title)}</div>
+            <div class="agent-detail-sub">${escapeHtml(sess.cwd)} · mode: ${escapeHtml(sess.mode)}</div>
+          </div>
+        `;
+        const headBtns = document.createElement("div");
+        headBtns.className = "agent-toolbar-actions";
+
+        if (sess.status === "running") {
+          const stopBtn = document.createElement("button");
+          stopBtn.className = "agent-btn agent-btn-danger";
+          stopBtn.textContent = "Stop";
+          stopBtn.addEventListener("click", async () => {
+            await fetch(`/api/agent/sessions/${encodeURIComponent(sess.id)}/stop`, { method: "POST" });
+            await openManagedSession(sess.id);
+          });
+          headBtns.appendChild(stopBtn);
+        } else {
+          const delBtn = document.createElement("button");
+          delBtn.className = "agent-btn";
+          delBtn.textContent = "Close";
+          delBtn.addEventListener("click", async () => {
+            await fetch(`/api/agent/sessions/${encodeURIComponent(sess.id)}`, { method: "DELETE" });
+            aState.view = "new";
+            aState.selectedId = null;
+            aState.sessionDetail = null;
+            await fetchStatus();
+            drawMain();
+          });
+          headBtns.appendChild(delBtn);
+        }
+        head.appendChild(headBtns);
+        main.appendChild(head);
+
+        streamContainer = document.createElement("div");
+        streamContainer.className = "agent-stream";
+        (sess.events || []).forEach((ev) => streamContainer.appendChild(buildAgentEventEl(ev)));
+        main.appendChild(streamContainer);
+        streamContainer.scrollTop = streamContainer.scrollHeight;
+
+        const replyForm = document.createElement("form");
+        replyForm.className = "agent-reply-form";
+        const replyInput = document.createElement("input");
+        replyInput.className = "todo-input";
+        replyInput.placeholder =
+          sess.status === "running"
+            ? "Agent is running…"
+            : "Send follow-up instruction or approval…";
+        replyInput.disabled = !providerAvailable || sess.status === "running";
+        const sendBtn = document.createElement("button");
+        sendBtn.className = "agent-btn agent-btn-primary";
+        sendBtn.type = "submit";
+        sendBtn.textContent = "Send";
+        sendBtn.disabled = !providerAvailable || sess.status === "running";
+        replyForm.append(replyInput, sendBtn);
+
+        replyForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const prompt = replyInput.value.trim();
+          if (!prompt) return;
+          replyInput.value = "";
+          const resp = await fetch(`/api/agent/sessions/${encodeURIComponent(sess.id)}/message`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ prompt }),
+          });
+          if (resp.ok) {
+            aState.sessionDetail = await resp.json();
+            drawMain();
+          }
+        });
+        main.appendChild(replyForm);
+        return;
+      }
+
+      if (aState.view === "external" && aState.externalItem) {
+        const ext = aState.externalItem;
+        const extProvider = ext.provider || "agy";
+        const canResume = Boolean(providers[extProvider]?.available);
+        const box = document.createElement("div");
+        box.className = "agent-ext-detail";
+        box.innerHTML = `
+          <div class="agent-detail-title"><span class="agent-provider-tag agent-provider-${escapeHtml(
+            extProvider
+          )}">${escapeHtml(extProvider)}</span> ${escapeHtml(ext.title)}</div>
+          <div class="agent-detail-sub">Thread / Conversation ID: <code>${escapeHtml(
+            ext.conversation_id || ext.id
+          )}</code> · Status: <strong>${escapeHtml(ext.status)}</strong></div>
+          ${ext.preview ? `<div class="agent-ext-preview">${escapeHtml(ext.preview)}</div>` : ""}
+        `;
+
+        if (canResume) {
+          const form = document.createElement("form");
+          form.className = "agent-reply-form";
+          const input = document.createElement("input");
+          input.className = "todo-input";
+          input.placeholder = `Resume this ${extProvider} session with a follow-up prompt…`;
+          const btn = document.createElement("button");
+          btn.className = "agent-btn agent-btn-primary";
+          btn.type = "submit";
+          btn.textContent = "Resume & Steer";
+          form.append(input, btn);
+          form.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const prompt = input.value.trim();
+            if (!prompt) return;
+            const resp = await fetch("/api/agent/sessions", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                prompt,
+                provider: extProvider,
+                cwd: ext.cwd || aState.cwd || cfg.default_cwd,
+                mode: aState.mode,
+                title: ext.title,
+                conversation_id: ext.conversation_id || ext.id,
+              }),
+            });
+            if (resp.ok) {
+              const detail = await resp.json();
+              aState.view = "session";
+              aState.selectedId = detail.id;
+              aState.sessionDetail = detail;
+              await fetchStatus();
+              drawMain();
+            }
+          });
+          box.appendChild(form);
+        }
+        main.appendChild(box);
+        return;
+      }
+
+      // Launcher form ("new")
+      const form = document.createElement("form");
+      form.className = "agent-launcher";
+
+      if (!anyAvailable) {
+        const note = document.createElement("div");
+        note.className = "agent-notice";
+        note.innerHTML = `
+          <strong>Neither <code>agy</code> nor <code>codex</code> CLI is installed on this machine.</strong><br />
+          This panel degrades gracefully when no agent CLI is installed. Local session transcripts (if any) still appear on the left.
+        `;
+        form.appendChild(note);
+      }
+
+      const row = document.createElement("div");
+      row.className = "agent-form-row";
+
+      const providerSelect = document.createElement("select");
+      providerSelect.className = "agent-select";
+      const activeProvider = getEffectiveProvider();
+      Object.entries(providers).forEach(([key, info]) => {
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = info.available ? info.label : `${info.label} (not installed)`;
+        opt.disabled = !info.available;
+        if (activeProvider === key) opt.selected = true;
+        providerSelect.appendChild(opt);
+      });
+      providerSelect.disabled = !anyAvailable;
+      providerSelect.addEventListener("change", () => {
+        aState.provider = providerSelect.value;
+      });
+
+      const cwdInput = document.createElement("input");
+      cwdInput.className = "todo-input";
+      cwdInput.placeholder = "Project directory (e.g., ~/Projects/my-app)";
+      cwdInput.value = aState.cwd;
+      cwdInput.disabled = !anyAvailable;
+      cwdInput.addEventListener("input", () => {
+        aState.cwd = cwdInput.value;
+      });
+
+      const modeSelect = document.createElement("select");
+      modeSelect.className = "agent-select";
+      modeSelect.disabled = !anyAvailable;
+      [
+        ["accept-edits", "Workspace Write"],
+        ["plan", "Plan / Read-Only"],
+        ["auto", "Auto"],
+      ].forEach(([val, lbl]) => {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = lbl;
+        if (aState.mode === val) opt.selected = true;
+        modeSelect.appendChild(opt);
+      });
+      modeSelect.addEventListener("change", () => {
+        aState.mode = modeSelect.value;
+      });
+
+      row.append(providerSelect, cwdInput, modeSelect);
+
+      const promptArea = document.createElement("textarea");
+      promptArea.className = "agent-textarea";
+      promptArea.placeholder = anyAvailable
+        ? "Describe a coding task for agy or Codex (e.g., 'Run pytest and summarize any failures')…"
+        : "Install agy or OpenAI codex CLI to launch sessions from Dazzle.";
+      promptArea.disabled = !anyAvailable;
+
+      const footer = document.createElement("div");
+      footer.className = "agent-launcher-footer";
+      const errEl = document.createElement("span");
+      errEl.className = "agent-form-err";
+      const launchBtn = document.createElement("button");
+      launchBtn.className = "agent-btn agent-btn-primary";
+      launchBtn.type = "submit";
+      launchBtn.textContent = "▶ Launch Session";
+      launchBtn.disabled = !anyAvailable;
+      footer.append(errEl, launchBtn);
+
+      form.append(row, promptArea, footer);
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const prompt = promptArea.value.trim();
+        if (!prompt) return;
+        errEl.textContent = "";
+        launchBtn.disabled = true;
+        try {
+          const resp = await fetch("/api/agent/sessions", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              prompt,
+              provider: providerSelect.value,
+              cwd: cwdInput.value.trim() || cfg.default_cwd || null,
+              mode: modeSelect.value,
+              model: aState.model || null,
+            }),
+          });
+          if (!resp.ok) {
+            const payload = await resp.json().catch(() => ({ detail: resp.statusText }));
+            errEl.textContent = payload.detail || "Failed to launch session";
+            launchBtn.disabled = false;
+            return;
+          }
+          const detail = await resp.json();
+          aState.view = "session";
+          aState.selectedId = detail.id;
+          aState.sessionDetail = detail;
+          await fetchStatus();
+          drawMain();
+        } catch (err) {
+          errEl.textContent = String(err);
+          launchBtn.disabled = false;
+        }
+      });
+
+      main.appendChild(form);
+    }
+
+    async function openManagedSession(sessionId) {
+      const resp = await fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}`);
+      if (!resp.ok) return;
+      aState.view = "session";
+      aState.selectedId = sessionId;
+      aState.sessionDetail = await resp.json();
+      drawSidebar();
+      drawMain();
+    }
+
+    async function fetchStatus() {
+      const includeExt = cfg.show_external_sessions !== false;
+      const resp = await fetch(`/api/agent/status?include_external=${includeExt}`);
+      if (!resp.ok) return;
+      aState.statusData = await resp.json();
+      if (!aState.cwd && aState.statusData.default_cwd) {
+        aState.cwd = aState.statusData.default_cwd;
+      }
+      updateStatusPill();
+      drawSidebar();
+    }
+
+    state.agentHooks[panel.id] = {
+      onEvent(sessionId, ev) {
+        if (aState.view === "session" && aState.selectedId === sessionId) {
+          aState.sessionDetail?.events?.push(ev);
+          if (streamContainer) {
+            streamContainer.appendChild(buildAgentEventEl(ev));
+            streamContainer.scrollTop = streamContainer.scrollHeight;
+          }
+        }
+      },
+      async onSessionsUpdated() {
+        await fetchStatus();
+        if (aState.view === "session" && aState.selectedId) {
+          const resp = await fetch(`/api/agent/sessions/${encodeURIComponent(aState.selectedId)}`);
+          if (resp.ok) {
+            aState.sessionDetail = await resp.json();
+            drawMain();
+          }
+        }
+      },
+    };
+
+    updateStatusPill();
+    drawSidebar();
+    drawMain();
+    fetchStatus();
+  }
+
   els.refreshAll.addEventListener("click", async () => {
     els.refreshAll.disabled = true;
     await fetch("/api/refresh", { method: "POST" });
     els.refreshAll.disabled = false;
   });
+
+  if (els.logoutBtn) {
+    els.logoutBtn.addEventListener("click", async () => {
+      await fetch("/api/auth/logout", { method: "POST" });
+      location.href = "/login";
+    });
+  }
 
   // Update relative timestamps every 15s without re-fetching data.
   setInterval(() => {

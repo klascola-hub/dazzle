@@ -60,7 +60,7 @@ def _render_markdown_sections(body: str) -> list[dict[str, Any]]:
 
 
 def _read_markdown_doc(file_path: Path) -> dict[str, Any]:
-    raw_text = file_path.read_text(encoding="utf-8")
+    raw_text = file_path.read_text(encoding="utf-8-sig")
     frontmatter, body = _split_frontmatter(raw_text)
     mtime = datetime.fromtimestamp(file_path.stat().st_mtime, tz=timezone.utc).isoformat()
     full_html = markdown.markdown(body, extensions=["tables", "fenced_code", "nl2br"])
@@ -138,7 +138,7 @@ def fetch_file(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
         return SourcePayload(shape="tabular", data=rows, meta={"path": str(file_path), "rows": len(rows)})
 
     if fmt == "json":
-        parsed = json.loads(file_path.read_text(encoding="utf-8"))
+        parsed = json.loads(file_path.read_text(encoding="utf-8-sig"))
         if isinstance(parsed, list):
             return SourcePayload(shape="tabular", data=parsed, meta={"path": str(file_path), "rows": len(parsed)})
         if isinstance(parsed, dict):
@@ -158,10 +158,10 @@ def fetch_file(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
         return SourcePayload(shape="tabular", data=rows, meta={"path": str(file_path), "rows": len(rows)})
 
     if fmt in {"html", "htm"}:
-        return SourcePayload(shape="html", data=file_path.read_text(encoding="utf-8"), meta={"path": str(file_path)})
+        return SourcePayload(shape="html", data=file_path.read_text(encoding="utf-8-sig"), meta={"path": str(file_path)})
 
     # Plain text fallback rendered neatly as markdown card
-    text = file_path.read_text(encoding="utf-8")
+    text = file_path.read_text(encoding="utf-8-sig")
     return SourcePayload(
         shape="markdown",
         data={

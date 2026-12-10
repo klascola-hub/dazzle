@@ -66,6 +66,7 @@ class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8000
     network_access: bool = False
+    password: str | None = None
     db_path: str = ".dazzle/cache.db"
 
     @property
@@ -131,7 +132,7 @@ class VisualConfig(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    type: Literal["chart", "kpi", "table", "checklist", "markdown_card", "html"]
+    type: Literal["chart", "kpi", "table", "checklist", "markdown_card", "html", "agent"]
     # Chart options
     chart_type: Literal["line", "bar", "area", "scatter", "sparkline"] = "line"
     x: str | None = None
@@ -156,6 +157,12 @@ class VisualConfig(BaseModel):
     # HTML / iframe options
     iframe_url: str | None = None
     html: str | None = None
+    # AI Agent panel options (Antigravity `agy` and OpenAI `codex`)
+    default_provider: Literal["auto", "agy", "codex"] = "auto"
+    default_cwd: str | None = None
+    default_mode: Literal["plan", "accept-edits", "auto"] = "accept-edits"
+    default_model: str | None = None
+    show_external_sessions: bool = True
 
 
 class PanelConfig(BaseModel):
@@ -206,7 +213,7 @@ def load_config(config_path: str | Path) -> tuple[DashboardConfig, Path]:
     if env_file.exists():
         load_dotenv(env_file, override=False)
 
-    raw_text = path.read_text(encoding="utf-8")
+    raw_text = path.read_text(encoding="utf-8-sig")
     raw_data = yaml.safe_load(raw_text) or {}
     expanded = expand_env_vars(raw_data)
     config = DashboardConfig.model_validate(expanded)

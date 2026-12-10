@@ -32,7 +32,32 @@ sources:
     module: plugins/example_chart.py:fetch_watchlist
     interval: 5m
 
-  # --- Uncomment & customize examples below ---
+  # --- Uncomment & customize Phase 2 examples below ---
+  #
+  # # Personal To-Dos via Google Tasks (run `dazzle --google-auth --client-secret client_secret.json` once)
+  # personal_todos:
+  #   type: google_tasks
+  #   tasklist: "@default"
+  #   interval: 5m
+  #
+  # # Google Sheet (paste full URL or spreadsheet ID)
+  # budget_sheet:
+  #   type: google_sheet
+  #   spreadsheet_id: "https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit"
+  #   range: "Sheet1!A1:D50"
+  #   interval: 15m
+  #
+  # # Google Doc rendered as collapsible Markdown card
+  # weekly_notes:
+  #   type: google_doc
+  #   document_id: "https://docs.google.com/document/d/YOUR_DOC_ID/edit"
+  #   interval: 15m
+  #
+  # # Recent Google Drive files
+  # recent_drive:
+  #   type: google_drive
+  #   limit: 15
+  #   interval: 15m
   #
   # open_tickets_sql:
   #   type: sql
@@ -117,3 +142,14 @@ tabs:
               <p style="margin:0 0 8px;">Save changes to <code>dashboard.yaml</code>, <code>sample_data/TODO.md</code>, or <code>plugins/example_chart.py</code> and watch this screen update automatically.</p>
               <p style="margin:0; color:#94a3b8;">Inspect raw cached data anytime at <a href="/api/sources" target="_blank" style="color:#38bdf8;">/api/sources</a>.</p>
             </div>
+
+  - name: AI Agent
+    grid: { rows: 1, cols: 1 }
+    panels:
+      - title: AI Coding Agent (agy / Codex)
+        visual:
+          type: agent
+          default_provider: auto
+          default_cwd: .
+          default_mode: accept-edits
+          show_external_sessions: true

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,11 +13,12 @@ from typing import Any, Awaitable, Callable
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from dazzle.agent import AgentManager
 from dazzle.charts import build_plotly_figure
 from dazzle.config import DashboardConfig, PanelConfig, SourceConfig, load_config, resolve_path
 from dazzle.models import SourcePayload, SourceState
 from dazzle.sources import fetch_source, get_watched_paths, mutate_source
-from dazzle.sources.script import coerce_to_payload, load_python_callable
+from dazzle.sources.script import coerce_to_payload, load_python_callable, split_python_spec
 from dazzle.store import DashboardStore
 
 logger = logging.getLogger("dazzle")
@@ -33,7 +35,7 @@ class _ChangeHandler(FileSystemEventHandler):
     def _dispatch(self, raw_path: str | bytes) -> None:
         path = Path(raw_path.decode() if isinstance(raw_path, bytes) else raw_path).resolve()
         now = time.monotonic()
-        key = str(path)
+        key = os.path.normcase(str(path))
         if now - self._last_seen.get(key, 0.0) < 0.25:
             return
         self._last_seen[key] = now
@@ -70,6 +72,7 @@ class DashboardEngine:
         self._source_locks: dict[str, asyncio.Lock] = {}
         self._watched_sources: dict[Path, set[str]] = {}
         self._watched_plugin_files: set[Path] = set()
+        self.agent_manager = AgentManager(self.base_dir, self.broadcast)
 
     # --- Lifecycle -----------------------------------------------------------------
 
@@ -84,6 +87,7 @@ class DashboardEngine:
                 queue.put_nowait(None)  # type: ignore[arg-type]
             except asyncio.QueueFull:
                 pass
+        await self.agent_manager.stop_all()
         await self._stop_schedulers()
         self._stop_watcher()
         self.store.close()
@@ -147,21 +151,27 @@ class DashboardEngine:
             for target in get_watched_paths(source_cfg, self.base_dir):
                 self._watched_sources.setdefault(target, set()).add(source_id)
                 watch_dirs.add(target if target.is_dir() else target.parent)
-            if source_cfg.transform and ":" in source_cfg.transform:
-                p = resolve_path(source_cfg.transform.rsplit(":", 1)[0], self.base_dir)
-                self._watched_plugin_files.add(p)
-                watch_dirs.add(p.parent)
+            if source_cfg.transform:
+                parts = split_python_spec(source_cfg.transform)
+                if parts is not None:
+                    p = resolve_path(parts[0], self.base_dir)
+                    self._watched_plugin_files.add(p)
+                    watch_dirs.add(p.parent)
 
         for tab in self.config.tabs:
             for panel in tab.panels:
-                if panel.transform and ":" in panel.transform:
-                    p = resolve_path(panel.transform.rsplit(":", 1)[0], self.base_dir)
-                    self._watched_plugin_files.add(p)
-                    watch_dirs.add(p.parent)
-                if panel.visual.python_chart and ":" in panel.visual.python_chart:
-                    p = resolve_path(panel.visual.python_chart.rsplit(":", 1)[0], self.base_dir)
-                    self._watched_plugin_files.add(p)
-                    watch_dirs.add(p.parent)
+                if panel.transform:
+                    parts = split_python_spec(panel.transform)
+                    if parts is not None:
+                        p = resolve_path(parts[0], self.base_dir)
+                        self._watched_plugin_files.add(p)
+                        watch_dirs.add(p.parent)
+                if panel.visual.python_chart:
+                    parts = split_python_spec(panel.visual.python_chart)
+                    if parts is not None:
+                        p = resolve_path(parts[0], self.base_dir)
+                        self._watched_plugin_files.add(p)
+                        watch_dirs.add(p.parent)
 
         handler = _ChangeHandler(self._loop, self._handle_file_change)
         observer = Observer()
@@ -197,11 +207,24 @@ class DashboardEngine:
 
     async def reload_config(self) -> bool:
         """Hot-reload dashboard.yaml; keep previous valid config running if YAML has an error."""
-        try:
-            new_config, new_base = load_config(self.config_path)
-        except Exception as exc:  # noqa: BLE001
-            self.config_error = str(exc)
-            logger.warning("Config reload failed: %s", exc)
+        last_exc: Exception | None = None
+        new_config = None
+        new_base = None
+        for attempt in range(3):
+            try:
+                new_config, new_base = load_config(self.config_path)
+                last_exc = None
+                break
+            except PermissionError as exc:
+                last_exc = exc
+                await asyncio.sleep(0.15 * (attempt + 1))
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                break
+
+        if last_exc is not None or new_config is None or new_base is None:
+            self.config_error = str(last_exc)
+            logger.warning("Config reload failed: %s", last_exc)
             await self.broadcast({"type": "config_error", "error": self.config_error})
             return False
 
@@ -210,6 +233,7 @@ class DashboardEngine:
         self._stop_watcher()
         self.config = new_config
         self.base_dir = new_base
+        self.agent_manager.base_dir = new_base
         self._start_schedulers()
         self._start_watcher()
         await self.broadcast({"type": "dashboard_reloaded"})
@@ -232,7 +256,16 @@ class DashboardEngine:
         lock = self._source_locks.setdefault(source_id, asyncio.Lock())
         async with lock:
             try:
-                payload = await asyncio.to_thread(fetch_source, source_cfg, self.base_dir)
+                payload = None
+                for attempt in range(3):
+                    try:
+                        payload = await asyncio.to_thread(fetch_source, source_cfg, self.base_dir)
+                        break
+                    except PermissionError:
+                        if attempt == 2:
+                            raise
+                        await asyncio.sleep(0.15 * (attempt + 1))
+                assert payload is not None
                 if source_cfg.transform:
                     payload = await asyncio.to_thread(
                         self._apply_transform, payload, source_cfg.transform
@@ -332,12 +365,28 @@ class DashboardEngine:
             "kpi": None,
         }
 
-        # Static HTML / iframe panel without a data source
+        # Static HTML / iframe / agent panel without a data source
         if not panel.source:
             if visual.type == "html":
                 base_panel["data"] = {
                     "html": visual.html or "",
                     "iframe_url": visual.iframe_url,
+                }
+            elif visual.type == "agent":
+                default_cwd = (
+                    str(resolve_path(visual.default_cwd, self.base_dir))
+                    if visual.default_cwd
+                    else str(self.base_dir)
+                )
+                base_panel["data"] = {
+                    "available": self.agent_manager.is_available,
+                    "binary": self.agent_manager.binary_path,
+                    "providers": self.agent_manager.providers_info(),
+                    "default_provider": visual.default_provider,
+                    "default_cwd": default_cwd,
+                    "default_mode": visual.default_mode,
+                    "default_model": visual.default_model,
+                    "show_external_sessions": visual.show_external_sessions,
                 }
             return base_panel
 
@@ -475,5 +524,6 @@ class DashboardEngine:
             "title": self.config.server.title,
             "config_path": str(self.config_path),
             "config_error": self.config_error,
+            "auth_enabled": bool(self.config.server.network_access),
             "tabs": tabs,
         }

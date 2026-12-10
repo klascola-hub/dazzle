@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
+import stat
+import sys
+import time
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
+from starlette.websockets import WebSocketDisconnect
 
+from dazzle.agent import AgentManager, _extract_stream_events
 from dazzle.app import create_app
 from dazzle.charts import build_plotly_figure
 from dazzle.config import SourceConfig, VisualConfig, load_config, parse_duration
+from dazzle.engine import DashboardEngine
 from dazzle.models import SourcePayload
 from dazzle.sources import fetch_source, mutate_source
+from dazzle.sources.google import extract_google_id, get_google_access_token
 from dazzle.sources.http import fetch_http_json, fetch_rss
+from dazzle.sources.script import split_python_spec
 from dazzle.store import DashboardStore
 
 
@@ -196,7 +205,10 @@ def test_sql_and_script_sources(tmp_path: Path) -> None:
     assert sql_payload.shape == "tabular"
     assert sql_payload.data == [{"severity": "high", "cnt": 2}, {"severity": "low", "cnt": 1}]
 
-    shell_cfg = SourceConfig(type="shell", command='python3 -c "import json; print(json.dumps({\'ok\': True}))"')
+    shell_cfg = SourceConfig(
+        type="shell",
+        command=f'"{sys.executable}" -c "import json; print(json.dumps(dict(ok=True)))"',
+    )
     shell_payload = fetch_source(shell_cfg, tmp_path)
     assert shell_payload.shape == "metric"
     assert shell_payload.data == {"ok": True}
@@ -296,7 +308,8 @@ def test_fastapi_app_end_to_end() -> None:
 
         snap = client.get("/api/dashboard").json()
         assert snap["title"] == "Dazzle"
-        assert len(snap["tabs"]) == 2
+        assert len(snap["tabs"]) == 3
+        assert snap["auth_enabled"] is False
 
         overview_panels = snap["tabs"][0]["panels"]
         assert len(overview_panels) == 4
@@ -309,7 +322,498 @@ def test_fastapi_app_end_to_end() -> None:
         assert overview_panels[3]["visual_type"] == "kpi"
         assert overview_panels[3]["kpi"]["value"] == 19
 
+        # Agent tab present and exposes status metadata
+        agent_panel = snap["tabs"][2]["panels"][0]
+        assert agent_panel["visual_type"] == "agent"
+        assert "available" in agent_panel["data"]
+
         # WebSocket connects cleanly
         with client.websocket_connect("/ws") as ws:
             msg = ws.receive_json()
             assert msg == {"type": "connected"}
+
+
+def test_windows_bom_crlf_drive_letters_and_lock_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Windows drive-letter plugin spec parsing
+    assert split_python_spec(r"C:\Users\dev\plugins\chart.py:build_fig") == (
+        r"C:\Users\dev\plugins\chart.py",
+        "build_fig",
+    )
+    assert split_python_spec(r"C:\Users\dev\plugins\chart.py") is None
+    assert split_python_spec("plugins/example.py:fetch") == ("plugins/example.py", "fetch")
+
+    # 2. UTF-8 BOM in dashboard.yaml, TODO.md (with CRLF), and Markdown frontmatter
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_bytes(
+        "\ufeffserver:\r\n  title: Windows Test\r\nsources:\r\n  todos:\r\n    type: todo_markdown\r\n    path: TODO.md\r\ntabs: []\r\n".encode(
+            "utf-8"
+        )
+    )
+    cfg, _ = load_config(cfg_file)
+    assert cfg.server.title == "Windows Test"
+
+    todo_file = tmp_path / "TODO.md"
+    todo_file.write_bytes("\ufeff# Work\r\n- [ ] Check Excel report\r\n".encode("utf-8"))
+    todo_cfg = SourceConfig(type="todo_markdown", path=str(todo_file))
+    fetched = fetch_source(todo_cfg, tmp_path)
+    assert fetched.data[0]["section"] == "Work"
+    assert fetched.data[0]["text"] == "Check Excel report"
+
+    mutate_source(todo_cfg, "toggle", {"line_no": 1}, tmp_path)
+    raw_after = todo_file.read_bytes()
+    assert b"\r\n" in raw_after
+    assert b"- [x] Check Excel report" in raw_after
+
+    md_file = tmp_path / "project.md"
+    md_file.write_bytes("\ufeff---\r\ntitle: WinProj\r\nstatus: On Track\r\n---\r\n## Notes\r\nOK\r\n".encode("utf-8"))
+    md_payload = fetch_source(SourceConfig(type="markdown_file", path=str(md_file)), tmp_path)
+    assert md_payload.data["documents"][0]["name"] == "WinProj"
+    assert md_payload.data["documents"][0]["frontmatter"]["status"] == "On Track"
+
+    # 3. Transient PermissionError retry in engine.refresh_source
+    attempts = {"count": 0}
+    real_fetch = __import__("dazzle.engine", fromlist=["fetch_source"]).fetch_source
+
+    def flaky_fetch(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise PermissionError("Locked by OneDrive")
+        return real_fetch(source_cfg, base_dir)
+
+    monkeypatch.setattr("dazzle.engine.fetch_source", flaky_fetch)
+    engine = DashboardEngine(cfg_file)
+    try:
+        state = asyncio.run(engine.refresh_source("todos"))
+        assert state.status == "ok"
+        assert attempts["count"] == 2
+    finally:
+        engine.store.close()
+
+
+def test_agent_manager_graceful_degradation_streaming_and_transcripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. NDJSON event extraction sanity checks
+    evs, cid, attn = _extract_stream_events(
+        json.dumps({"type": "tool_use", "name": "read_file", "input": {"path": "a.py"}, "conversation_id": "conv-1"})
+    )
+    assert cid == "conv-1"
+    assert attn is False
+    assert evs[0]["kind"] == "tool_call" and evs[0]["name"] == "read_file"
+
+    # 2. Graceful degradation when neither agy nor codex is installed
+    monkeypatch.setattr("dazzle.agent.find_agy_binary", lambda _p=None: None)
+    monkeypatch.setattr("dazzle.agent.find_codex_binary", lambda _p=None: None)
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text(
+        "tabs:\n  - name: Agent\n    panels:\n      - title: Agent\n        visual: { type: agent }\n",
+        encoding="utf-8",
+    )
+    app = create_app(cfg_file)
+    with TestClient(app) as client:
+        st = client.get("/api/agent/status?include_external=false").json()
+        assert st["available"] is False
+        assert st["providers"]["agy"]["available"] is False
+        assert st["providers"]["codex"]["available"] is False
+        resp = client.post("/api/agent/sessions", json={"prompt": "Hello"})
+        assert resp.status_code == 503
+
+    # 3. Local transcript scanning with waiting-for-input attention detection
+    brain_dir = tmp_path / "brain"
+    log_dir = brain_dir / "conv-waiting-123" / ".system_generated" / "logs"
+    log_dir.mkdir(parents=True)
+    (log_dir / "transcript.jsonl").write_text(
+        json.dumps({"role": "user", "text": "Deploy staging build"})
+        + "\n"
+        + json.dumps({"role": "assistant", "text": "Should I run database migrations now?"})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 4. Simulated agy binary emitting stream-json events (cross-platform Linux + Windows)
+    fake_script = tmp_path / "fake_agy_impl.py"
+    fake_script.write_text(
+        "import json, sys\n"
+        "prompt = sys.argv[-1]\n"
+        "print(json.dumps({'type': 'init', 'conversation_id': 'conv-live-42'}), flush=True)\n"
+        "print(json.dumps({'type': 'tool_use', 'name': 'run_tests', 'input': {'cmd': 'pytest'}}), flush=True)\n"
+        "print(json.dumps({'type': 'tool_result', 'name': 'run_tests', 'output': '9 passed'}), flush=True)\n"
+        "print(json.dumps({'type': 'assistant', 'text': f'Completed: {prompt}'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        fake_agy = tmp_path / "fake_agy.bat"
+        fake_agy.write_text(f'@echo off\r\n"{sys.executable}" "{fake_script}" %*\r\n', encoding="utf-8")
+    else:
+        fake_agy = tmp_path / "fake_agy"
+        fake_agy.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_script}" "$@"\n', encoding="utf-8")
+        fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    # Restore find_agy_binary and use our fake executable directly
+    monkeypatch.undo()
+    events_seen: list[dict] = []
+
+    async def _broadcast(ev: dict) -> None:
+        events_seen.append(ev)
+
+    async def _run_agent_flow() -> None:
+        mgr = AgentManager(tmp_path, _broadcast, agy_binary=str(fake_agy), brain_dir=brain_dir)
+        assert mgr.is_available is True
+
+        ext = await mgr.list_external_sessions()
+        assert len(ext) == 1
+        assert ext[0]["id"] == "conv-waiting-123"
+        assert ext[0]["needs_attention"] is True
+        assert ext[0]["status"] == "waiting_input"
+
+        sess = await mgr.start_session(prompt="Check tests", cwd=str(tmp_path))
+        assert sess._task is not None
+        await sess._task
+        assert sess.status == "idle"
+        assert sess.conversation_id == "conv-live-42"
+        kinds = [e["kind"] for e in sess.events]
+        assert "tool_call" in kinds
+        assert "tool_result" in kinds
+        assert "assistant" in kinds
+        assert any("Completed: Check tests" in str(e.get("text", "")) for e in sess.events)
+
+    asyncio.run(_run_agent_flow())
+
+
+def test_codex_cli_provider_streaming_resume_and_session_scan(tmp_path: Path) -> None:
+    # 1. Codex NDJSON event extraction
+    evs_start, tid, _ = _extract_stream_events(
+        json.dumps({"type": "thread.started", "thread_id": "thr-001"})
+    )
+    assert tid == "thr-001"
+    assert evs_start[0]["kind"] == "system"
+
+    evs_cmd, _, _ = _extract_stream_events(
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "command_execution",
+                    "command": "pytest -q",
+                    "aggregated_output": "14 passed",
+                    "exit_code": 0,
+                },
+            }
+        )
+    )
+    assert evs_cmd[0]["kind"] == "tool_result"
+    assert "14 passed" in evs_cmd[0]["text"]
+
+    # 2. Local ~/.codex/sessions/**/*.jsonl scanning
+    codex_dir = tmp_path / "codex_sessions" / "2026" / "12" / "10"
+    codex_dir.mkdir(parents=True)
+    (codex_dir / "rollout-abc.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "thr-local-77", "cwd": str(tmp_path)}})
+        + "\n"
+        + json.dumps({"type": "response_item", "payload": {"role": "user", "content": [{"text": "Refactor SQL loader"}]}})
+        + "\n"
+        + json.dumps({"type": "response_item", "payload": {"role": "assistant", "content": [{"text": "Ready to proceed?"}]}})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 3. Simulated `codex` CLI handling both `exec --json` and `exec ... resume <thread_id> --json`
+    fake_codex_impl = tmp_path / "fake_codex_impl.py"
+    fake_codex_impl.write_text(
+        "import json, sys\n"
+        "argv = sys.argv[1:]\n"
+        "prompt = argv[-1]\n"
+        "if 'resume' in argv:\n"
+        "    idx = argv.index('resume')\n"
+        "    tid = argv[idx + 1]\n"
+        "    print(json.dumps({'type': 'thread.started', 'thread_id': tid}), flush=True)\n"
+        "    print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': f'Resumed {tid}: {prompt}'}}), flush=True)\n"
+        "else:\n"
+        "    print(json.dumps({'type': 'thread.started', 'thread_id': 'thr-live-99'}), flush=True)\n"
+        "    print(json.dumps({'type': 'item.started', 'item': {'type': 'command_execution', 'command': 'ls'}}), flush=True)\n"
+        "    print(json.dumps({'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'ls', 'aggregated_output': 'app.py', 'exit_code': 0}}), flush=True)\n"
+        "    print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': f'Codex handled: {prompt}'}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.completed'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        fake_codex = tmp_path / "fake_codex.bat"
+        fake_codex.write_text(f'@echo off\r\n"{sys.executable}" "{fake_codex_impl}" %*\r\n', encoding="utf-8")
+    else:
+        fake_codex = tmp_path / "fake_codex"
+        fake_codex.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_codex_impl}" "$@"\n', encoding="utf-8")
+        fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IEXEC)
+
+    async def _noop_broadcast(_ev: dict) -> None:
+        return None
+
+    async def _run_codex_flow() -> None:
+        mgr = AgentManager(
+            tmp_path,
+            _noop_broadcast,
+            codex_binary=str(fake_codex),
+            brain_dir=tmp_path / "no_brain",
+            codex_sessions_dir=tmp_path / "codex_sessions",
+        )
+        assert mgr.provider_available("codex") is True
+
+        ext = await mgr.list_external_sessions()
+        assert len(ext) == 1
+        assert ext[0]["provider"] == "codex"
+        assert ext[0]["conversation_id"] == "thr-local-77"
+        assert ext[0]["needs_attention"] is True
+
+        sess = await mgr.start_session(provider="codex", prompt="Inspect repo", cwd=str(tmp_path), mode="plan")
+        assert sess.provider == "codex"
+        assert sess._task is not None
+        await sess._task
+        assert sess.status == "idle"
+        assert sess.conversation_id == "thr-live-99"
+        assert any("Codex handled: Inspect repo" in str(e.get("text", "")) for e in sess.events)
+
+        # Follow-up turn resumes the exact Codex thread_id
+        await mgr.send_message(sess.id, "Now add tests")
+        assert sess._task is not None
+        await sess._task
+        assert any("Resumed thr-live-99: Now add tests" in str(e.get("text", "")) for e in sess.events)
+
+    asyncio.run(_run_codex_flow())
+
+
+def test_google_workspace_connectors_and_token_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert extract_google_id("https://docs.google.com/spreadsheets/d/SHEET_123/edit#gid=0") == "SHEET_123"
+    assert extract_google_id("https://drive.google.com/drive/folders/FOLDER_99") == "FOLDER_99"
+
+    # Expired token triggers automatic refresh
+    token_file = tmp_path / "google_token.json"
+    token_file.write_text(
+        json.dumps(
+            {
+                "access_token": "old-token",
+                "refresh_token": "ref-xyz",
+                "expires_at": int(time.time()) - 100,
+                "client_id": "cid-1",
+                "client_secret": "csec-1",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tasks_state = [
+        {"id": "t1", "title": "Buy groceries #home", "status": "needsAction", "due": "2026-12-15T00:00:00.000Z"},
+        {"id": "t2", "title": "File taxes", "status": "completed"},
+    ]
+
+    class _MockResp:
+        def __init__(self, data: dict) -> None:
+            self._data = data
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._data
+
+    class _MockGoogleClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self) -> "_MockGoogleClient":
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, url: str, data=None, json=None, headers=None):
+            if "oauth2.googleapis.com/token" in url:
+                return _MockResp({"access_token": "fresh-token", "expires_in": 3600})
+            if "/tasks" in url:
+                new_task = {"id": "t3", "title": json["title"], "status": "needsAction", "due": json.get("due")}
+                tasks_state.append(new_task)
+                return _MockResp(new_task)
+            raise AssertionError(f"Unexpected POST {url}")
+
+        def get(self, url: str, headers=None, params=None):
+            assert headers["Authorization"] == "Bearer fresh-token"
+            if "tasks.googleapis.com" in url:
+                return _MockResp({"items": list(tasks_state)})
+            if "sheets.googleapis.com" in url:
+                return _MockResp({"values": [["month", "spend"], ["Nov", "1200"], ["Dec", "1450.5"]]})
+            if "docs.googleapis.com" in url:
+                return _MockResp(
+                    {
+                        "title": "Weekly Plan",
+                        "body": {
+                            "content": [
+                                {
+                                    "paragraph": {
+                                        "paragraphStyle": {"namedStyleType": "HEADING_2"},
+                                        "elements": [{"textRun": {"content": "Goals\n"}}],
+                                    }
+                                },
+                                {
+                                    "paragraph": {
+                                        "bullet": {"listId": "l1"},
+                                        "elements": [{"textRun": {"content": "Finish Phase 2\n"}}],
+                                    }
+                                },
+                            ]
+                        },
+                    }
+                )
+            if "drive/v3/files" in url:
+                return _MockResp(
+                    {
+                        "files": [
+                            {
+                                "id": "f1",
+                                "name": "Roadmap",
+                                "mimeType": "application/vnd.google-apps.document",
+                                "modifiedTime": "2026-12-10T10:30:00Z",
+                                "webViewLink": "https://docs.google.com/document/d/f1/edit",
+                                "owners": [{"displayName": "Alex"}],
+                            }
+                        ]
+                    }
+                )
+            raise AssertionError(f"Unexpected GET {url}")
+
+        def patch(self, url: str, headers=None, json=None):
+            for t in tasks_state:
+                if url.endswith(f"/{t['id']}"):
+                    t.update(json)
+                    return _MockResp(t)
+            raise AssertionError(f"Task not found for PATCH {url}")
+
+        def delete(self, url: str, headers=None):
+            tasks_state[:] = [t for t in tasks_state if not url.endswith(f"/{t['id']}")]
+            return _MockResp({})
+
+    monkeypatch.setattr(httpx, "Client", _MockGoogleClient)
+
+    # Refresh works and persists fresh token
+    tok = get_google_access_token({"token_path": str(token_file)}, tmp_path)
+    assert tok == "fresh-token"
+    assert json.loads(token_file.read_text(encoding="utf-8"))["access_token"] == "fresh-token"
+
+    # Google Tasks fetch + add + toggle + delete
+    gt_cfg = SourceConfig(type="google_tasks", token_path=str(token_file))
+    p = fetch_source(gt_cfg, tmp_path)
+    assert p.shape == "checklist"
+    assert len(p.data) == 2
+    assert p.data[0]["due"] == "2026-12-15"
+
+    p_added = mutate_source(gt_cfg, "add", {"text": "Book flights @2026-12-20"}, tmp_path)
+    assert len(p_added.data) == 3
+    assert any(i["due"] == "2026-12-20" for i in p_added.data)
+
+    p_toggled = mutate_source(gt_cfg, "toggle", {"id": "t1", "done": True}, tmp_path)
+    assert next(i for i in p_toggled.data if i["id"] == "t1")["done"] is True
+
+    p_deleted = mutate_source(gt_cfg, "delete", {"id": "t3"}, tmp_path)
+    assert len(p_deleted.data) == 2
+
+    # Google Sheet
+    gs_payload = fetch_source(
+        SourceConfig(
+            type="google_sheet",
+            spreadsheet_id="https://docs.google.com/spreadsheets/d/SHEET_123/edit",
+            range="Sheet1!A1:B3",
+            token_path=str(token_file),
+        ),
+        tmp_path,
+    )
+    assert gs_payload.shape == "tabular"
+    assert gs_payload.data == [{"month": "Nov", "spend": 1200}, {"month": "Dec", "spend": 1450.5}]
+
+    # Google Doc
+    gd_payload = fetch_source(
+        SourceConfig(type="google_doc", document_id="DOC_1", token_path=str(token_file)),
+        tmp_path,
+    )
+    assert gd_payload.shape == "markdown"
+    doc = gd_payload.data["documents"][0]
+    assert doc["name"] == "Weekly Plan"
+    assert any(s["title"] == "Goals" for s in doc["sections"])
+
+    # Google Drive
+    drv_payload = fetch_source(
+        SourceConfig(type="google_drive", token_path=str(token_file)),
+        tmp_path,
+    )
+    assert drv_payload.shape == "tabular"
+    assert drv_payload.data[0]["type"] == "Google Doc"
+    assert drv_payload.data[0]["owner"] == "Alex"
+
+
+def test_network_hosting_password_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text(
+        """
+server:
+  title: Home Dazzle
+  network_access: true
+  db_path: .dazzle/cache.db
+sources: {}
+tabs:
+  - name: Home
+    panels:
+      - title: Hello
+        visual: { type: html, html: "<p>Secret Home View</p>" }
+""",
+        encoding="utf-8",
+    )
+
+    # Refuses to start unauthenticated when network_access: true and no password set
+    monkeypatch.delenv("DAZZLE_PASSWORD", raising=False)
+    with pytest.raises(ValueError, match="DAZZLE_PASSWORD"):
+        create_app(cfg_file)
+
+    # With DAZZLE_PASSWORD set in .env, enforces auth across HTTP & WebSocket
+    (tmp_path / ".env").write_text("DAZZLE_PASSWORD=super-secret-lan-pw\n", encoding="utf-8")
+    try:
+        app = create_app(cfg_file)
+        with TestClient(app) as client:
+            # Unauthenticated browser request redirects to /login
+            r_home = client.get("/", follow_redirects=False)
+            assert r_home.status_code == 303
+            assert r_home.headers["location"] == "/login"
+
+            # Login page loads cleanly
+            r_login_page = client.get("/login")
+            assert r_login_page.status_code == 200
+            assert "Home Dazzle" in r_login_page.text
+
+            # Unauthenticated API returns 401
+            assert client.get("/api/dashboard").status_code == 401
+
+            # Unauthenticated WebSocket rejected
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect("/ws"):
+                    pass
+
+            # Wrong password fails
+            assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+
+            # Correct password sets HttpOnly session cookie
+            r_ok = client.post("/api/auth/login", json={"password": "super-secret-lan-pw"})
+            assert r_ok.status_code == 200
+
+            # Now authenticated across UI, API, and WebSocket
+            assert client.get("/").status_code == 200
+            snap = client.get("/api/dashboard").json()
+            assert snap["auth_enabled"] is True
+            assert snap["title"] == "Home Dazzle"
+
+            with client.websocket_connect("/ws") as ws:
+                assert ws.receive_json() == {"type": "connected"}
+
+            # Logout clears cookie and locks dashboard again
+            assert client.post("/api/auth/logout").status_code == 200
+            assert client.get("/api/dashboard").status_code == 401
+    finally:
+        monkeypatch.delenv("DAZZLE_PASSWORD", raising=False)

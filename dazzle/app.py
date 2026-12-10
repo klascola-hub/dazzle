@@ -5,6 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import socket
+import threading
+import time
+import urllib.parse
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,11 +16,17 @@ from typing import Any
 
 import plotly
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from dazzle.auth import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    AuthManager,
+    render_login_html,
+)
 from dazzle.engine import DashboardEngine
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -28,9 +38,39 @@ class ActionRequest(BaseModel):
     payload: dict[str, Any] = {}
 
 
+class AgentSessionCreateRequest(BaseModel):
+    prompt: str
+    provider: str | None = None
+    cwd: str | None = None
+    mode: str = "accept-edits"
+    model: str | None = None
+    title: str | None = None
+    conversation_id: str | None = None
+
+
+class AgentMessageRequest(BaseModel):
+    prompt: str
+
+
+class LoginRequest(BaseModel):
+    password: str
+
+
 def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
     """Create the FastAPI app wired to a DashboardEngine for the given config file."""
     engine = DashboardEngine(config_path)
+    auth = AuthManager(engine.store.db_path.parent)
+
+    def _active_password() -> str | None:
+        if not engine.config.server.network_access:
+            return None
+        return auth.resolve_password(engine.config.server.password)
+
+    if engine.config.server.network_access and not _active_password():
+        raise ValueError(
+            "server.network_access is true, but no password is set. "
+            "Set DAZZLE_PASSWORD in your .env file (or server.password in dashboard.yaml)."
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -42,7 +82,118 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     app = FastAPI(title="Dazzle Dashboard", lifespan=lifespan)
     app.state.engine = engine
+    app.state.auth = auth
+
+    @app.middleware("http")
+    async def auth_middleware(request: Request, call_next):
+        if not engine.config.server.network_access:
+            return await call_next(request)
+
+        path = request.url.path
+        if path in {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/status"} or path.startswith(
+            "/static/"
+        ):
+            return await call_next(request)
+
+        expected_pw = _active_password()
+        if not expected_pw:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": "network_access is enabled without DAZZLE_PASSWORD set in .env."
+                },
+            )
+
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if auth.verify_session_token(token, expected_pw):
+            return await call_next(request)
+
+        if path.startswith("/api/"):
+            return JSONResponse(status_code=401, content={"detail": "Authentication required"})
+        return RedirectResponse(url="/login", status_code=303)
+
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/login", include_in_schema=False)
+    async def login_page(request: Request):
+        if not engine.config.server.network_access:
+            return RedirectResponse(url="/", status_code=303)
+        expected_pw = _active_password()
+        if expected_pw and auth.verify_session_token(
+            request.cookies.get(SESSION_COOKIE_NAME), expected_pw
+        ):
+            return RedirectResponse(url="/", status_code=303)
+        return HTMLResponse(render_login_html(title=engine.config.server.title))
+
+    @app.post("/login", include_in_schema=False)
+    async def login_form_submit(request: Request):
+        if not engine.config.server.network_access:
+            return RedirectResponse(url="/", status_code=303)
+        expected_pw = _active_password()
+        if not expected_pw:
+            return HTMLResponse(
+                render_login_html(
+                    title=engine.config.server.title,
+                    error="DAZZLE_PASSWORD is not configured in .env.",
+                ),
+                status_code=503,
+            )
+        raw_body = (await request.body()).decode("utf-8", errors="replace")
+        form_data = urllib.parse.parse_qs(raw_body)
+        candidate = (form_data.get("password") or [""])[0]
+        if not auth.verify_password(candidate, expected_pw):
+            return HTMLResponse(
+                render_login_html(
+                    title=engine.config.server.title,
+                    error="Incorrect password. Try again.",
+                ),
+                status_code=401,
+            )
+        resp = RedirectResponse(url="/", status_code=303)
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=auth.create_session_token(expected_pw),
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+        )
+        return resp
+
+    @app.get("/api/auth/status")
+    async def auth_status(request: Request) -> dict[str, Any]:
+        if not engine.config.server.network_access:
+            return {"auth_enabled": False, "authenticated": True}
+        expected_pw = _active_password()
+        authed = bool(
+            expected_pw
+            and auth.verify_session_token(request.cookies.get(SESSION_COOKIE_NAME), expected_pw)
+        )
+        return {"auth_enabled": True, "authenticated": authed}
+
+    @app.post("/api/auth/login")
+    async def api_login(req: LoginRequest) -> JSONResponse:
+        if not engine.config.server.network_access:
+            return JSONResponse({"status": "ok", "auth_enabled": False})
+        expected_pw = _active_password()
+        if not expected_pw:
+            raise HTTPException(status_code=503, detail="DAZZLE_PASSWORD is not configured.")
+        if not auth.verify_password(req.password, expected_pw):
+            raise HTTPException(status_code=401, detail="Invalid password")
+        resp = JSONResponse({"status": "ok", "auth_enabled": True})
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=auth.create_session_token(expected_pw),
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    async def api_logout() -> JSONResponse:
+        resp = JSONResponse({"status": "logged_out"})
+        resp.delete_cookie(SESSION_COOKIE_NAME)
+        return resp
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
@@ -101,8 +252,72 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # --- Antigravity (`agy`) AI Agent Panel API ------------------------------------
+
+    @app.get("/api/agent/status")
+    async def agent_status(include_external: bool = True) -> dict[str, Any]:
+        return await engine.agent_manager.get_status(include_external=include_external)
+
+    @app.get("/api/agent/sessions/{session_id}")
+    async def get_agent_session(session_id: str) -> dict[str, Any]:
+        session = engine.agent_manager.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Unknown agent session '{session_id}'")
+        return session.to_detail()
+
+    @app.post("/api/agent/sessions")
+    async def create_agent_session(req: AgentSessionCreateRequest) -> dict[str, Any]:
+        try:
+            session = await engine.agent_manager.start_session(
+                prompt=req.prompt,
+                provider=req.provider,
+                cwd=req.cwd,
+                mode=req.mode,
+                model=req.model,
+                title=req.title,
+                conversation_id=req.conversation_id,
+            )
+            return session.to_detail()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/agent/sessions/{session_id}/message")
+    async def send_agent_message(session_id: str, req: AgentMessageRequest) -> dict[str, Any]:
+        try:
+            session = await engine.agent_manager.send_message(session_id, req.prompt)
+            return session.to_detail()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/agent/sessions/{session_id}/stop")
+    async def stop_agent_session(session_id: str) -> dict[str, Any]:
+        stopped = await engine.agent_manager.stop_session(session_id)
+        if not stopped:
+            raise HTTPException(status_code=404, detail=f"Unknown agent session '{session_id}'")
+        return {"status": "stopped"}
+
+    @app.delete("/api/agent/sessions/{session_id}")
+    async def delete_agent_session(session_id: str) -> dict[str, Any]:
+        deleted = engine.agent_manager.delete_session(session_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Unknown agent session '{session_id}'")
+        await engine.broadcast({"type": "agent_sessions_updated"})
+        return {"status": "deleted"}
+
     @app.websocket("/ws")
     async def websocket_updates(ws: WebSocket) -> None:
+        if engine.config.server.network_access:
+            expected_pw = _active_password()
+            token = ws.cookies.get(SESSION_COOKIE_NAME)
+            if not expected_pw or not auth.verify_session_token(token, expected_pw):
+                await ws.close(code=4401)
+                return
         await ws.accept()
         queue = engine.subscribe()
         try:
@@ -121,6 +336,22 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
     return app
 
 
+def _open_browser_when_ready(host: str, port: int, url: str) -> None:
+    """Wait until the local HTTP port accepts connections, then open the browser."""
+    def _worker() -> None:
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection((host, port), timeout=0.25):
+                    webbrowser.open(url)
+                    return
+            except OSError:
+                time.sleep(0.15)
+        webbrowser.open(url)
+
+    threading.Thread(target=_worker, name="dazzle-open-browser", daemon=True).start()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the Dazzle personal dashboard.")
     parser.add_argument(
@@ -132,11 +363,46 @@ def main() -> None:
     parser.add_argument("--host", default=None, help="Override server host")
     parser.add_argument("--port", type=int, default=None, help="Override server port")
     parser.add_argument("--open", action="store_true", help="Open dashboard in your browser")
+    parser.add_argument(
+        "--google-auth",
+        action="store_true",
+        help="Run interactive Google Workspace OAuth setup and exit",
+    )
+    parser.add_argument(
+        "--client-secret",
+        default=None,
+        help="Path to Google Desktop OAuth client_secret.json (for --google-auth)",
+    )
+    parser.add_argument(
+        "--token-path",
+        default=None,
+        help="Output path for Google OAuth token JSON (default: .dazzle/google_token.json)",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
     config_path = Path(args.config).expanduser().resolve()
+
+    if args.google_auth:
+        from dotenv import load_dotenv
+
+        from dazzle.config import resolve_path
+        from dazzle.sources.google import run_google_oauth_setup
+
+        base_dir = config_path.parent if config_path.exists() else Path.cwd()
+        env_file = base_dir / ".env"
+        if env_file.exists():
+            load_dotenv(env_file, override=False)
+        token_target = resolve_path(args.token_path or ".dazzle/google_token.json", base_dir)
+        run_google_oauth_setup(
+            token_path=token_target,
+            client_secret_path=args.client_secret,
+            open_browser=True,
+        )
+        print(f"  Saved Google OAuth token to {token_target}\n")
+        return
+
     if not config_path.exists():
         raise SystemExit(f"Config file not found: {config_path}")
 
@@ -148,10 +414,12 @@ def main() -> None:
     display_host = "127.0.0.1" if host == "0.0.0.0" else host
     url = f"http://{display_host}:{port}"
     print(f"\n  Dazzle running at {url}")
+    if server_cfg.network_access:
+        print(f"  Home-network hosting ENABLED (bound to {host}, password auth active)")
     print(f"  Config: {config_path}\n")
 
     if args.open:
-        webbrowser.open(url)
+        _open_browser_when_ready(display_host, port, url)
 
     uvicorn.run(
         app,

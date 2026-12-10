@@ -6,25 +6,25 @@
 
 ## 1. Agreed Design Decisions & Constraints
 
-- **Target machines:** Separate local instances on **Linux/Chromebook (home)** and **Windows (work)** — no Docker or admin rights required.
-- **Memory budget:** `< 1 GB` running footprint (currently ~98 MB RSS including Plotly).
+- **Target machines:** Separate local instances on **Linux/Chromebook (home)** and **Windows (work, Python 3.13)** — no Docker or admin rights required.
+- **Memory budget:** `< 1 GB` running footprint (~98 MB RSS including Plotly, zero extra heavy SDKs added in Phase 2).
 - **Code philosophy:** Flat, readable Python backend (no 3+ layer enterprise abstractions); charts must be human-editable in ~5 lines of YAML or ~15 lines of Python Plotly (no TypeScript/Node.js build step).
-- **Stack:** Python 3.13 + FastAPI + SQLite + Plotly + PyYAML/Pydantic + Watchdog + minimal zero-build HTML/CSS/JS frontend (with offline-bundled `plotly.min.js`).
+- **Stack:** Python 3.13 + FastAPI + SQLite + Plotly + PyYAML/Pydantic + Watchdog + httpx + minimal zero-build HTML/CSS/JS frontend (with offline-bundled `plotly.min.js`).
 - **Layout:** Viewport-locked (no page scrolling), configurable grid (default 2×2), multiple tabs when more panels are needed.
 - **Configuration lifecycle:** Config-as-code first (`dashboard.yaml` + drop-in `plugins/*.py`, hot-reloaded on save), designed so Phase 3 can layer a visual editor writing back to the same YAML schema.
 - **Architecture:** Decoupled typed pipeline (`Source → SQLite Cache/History → Optional Python Transform → Visualization`), supporting multiple panels per source and bidirectional write-back actions (e.g., To-Dos).
 - **Offline / VPN resilience:** Always serve cached data from SQLite with a subtle **Stale / Cached** badge when a source fails (e.g., off corporate VPN).
-- **Network security:** Private localhost (`127.0.0.1`) by default with no login on work laptop; opt-in home-network hosting flag (`network_access: true`) + simple `.env` password planned for Phase 2.
+- **Network security:** Private localhost (`127.0.0.1`) by default with no login on work laptop; opt-in home-network hosting flag (`network_access: true`) + `.env` `DAZZLE_PASSWORD` session auth.
 - **To-Do & Project workflows:**
-  - Work To-Dos: Local Markdown file synced via OneDrive (offline-safe, two-way editable).
-  - Personal To-Dos: Google Tasks (Phase 2).
-  - Monitored Projects: Structured `.md` / text files (with YAML frontmatter & collapsible `##` sections) updatable by the user or an AI from emails/verbal updates.
+  - Work To-Dos: Local Markdown file synced via OneDrive (offline-safe, two-way editable, UTF-8 BOM & CRLF safe).
+  - Personal To-Dos: Bidirectional Google Tasks (`google_tasks`) using the shared interactive checklist UI.
+  - Monitored Projects: Structured `.md` / text files (with YAML frontmatter & collapsible `##` sections) or Google Docs (`google_doc`).
 
 ---
 
 ## 2. Completed — Phase 1 (Core Engine & First Working Dashboard)
 
-Status: **Complete & verified** (`9/9` tests passing via `.venv/bin/pytest`, ~98 MB RSS).
+Status: **Complete & verified**
 
 - [x] Project packaging & dependencies (`pyproject.toml`, `.gitignore`, `.venv` with Python 3.13)
 - [x] Core data shapes & models (`dazzle/models.py`)
@@ -32,44 +32,54 @@ Status: **Complete & verified** (`9/9` tests passing via `.venv/bin/pytest`, ~98
 - [x] SQLite latest-snapshot cache, offline/stale fallback, and opt-in `record_history` (`dazzle/store.py`)
 - [x] Background scheduler, `watchdog` file watcher (config + watched files + plugins), transform runner, and WebSocket broadcaster (`dazzle/engine.py`)
 - [x] Human-editable Plotly chart builder for YAML specs and Python chart plugins (`dazzle/charts.py`)
-- [x] Built-in Phase 1 data sources (`dazzle/sources/`):
-  - `todo_markdown` (`todo_md.py`) — bidirectional add/toggle/edit/delete preserving prose
-  - `markdown_file` & `file` (`file.py`) — single/folder `.md` with frontmatter + CSV, JSON, Excel `.xlsx`, plain text
-  - `sql` (`sql.py`) — SQLite, PostgreSQL, MySQL via SQLAlchemy
-  - `http_json` / `http` & `rss` (`http.py`) — REST JSON (`json_path`) and RSS 2.0 / Atom feeds
-  - `shell` & `python` (`script.py`) — command execution and drop-in Python plugin loader
+- [x] Built-in Phase 1 data sources (`dazzle/sources/`): `todo_markdown`, `markdown_file`, `file`, `sql`, `http_json`/`http`, `rss`, `shell`, `python`
 - [x] FastAPI server, REST endpoints, WebSocket `/ws`, offline `/vendor/plotly.min.js`, and `dazzle` CLI (`dazzle/app.py`)
-- [x] Viewport-locked tabbed grid UI supporting all 6 visuals (`dazzle/static/`): Plotly charts, KPI cards + sparklines + thresholds, filterable/sortable tables, interactive checklists, collapsible Markdown project cards, custom HTML/iframes
+- [x] Viewport-locked tabbed grid UI supporting all 6 Phase 1 visuals (`dazzle/static/`)
 - [x] Starter `dashboard.yaml`, sample data (`sample_data/`), example Python plugins (`plugins/example_chart.py`), `README.md`, and test suite (`tests/test_dazzle.py`)
+
+---
+
+## 3. Completed — Phase 2 (Windows Polish, AI Agent Panel, Google Connectors & Home Hosting)
+
+Status: **Complete & verified** (`14/14` tests passing via `.venv/bin/pytest -v`)
+
+- [x] **Windows Hardening & Launchers:**
+  - `start_dazzle.bat` (one-click `.venv` bootstrap + launch) and `scripts/setup_windows.ps1` (PowerShell setup + optional Desktop shortcut, no admin rights required)
+  - UTF-8 BOM (`utf-8-sig`) tolerance across `dashboard.yaml`, `TODO.md`, Markdown, JSON, and text sources + CRLF preservation in `todo_markdown` writes
+  - `PermissionError` backoff retries in `dazzle/engine.py` for transient OneDrive/Excel/Notepad locks on Windows
+  - Drive-letter-safe `path/to/file.py:func` parsing (`split_python_spec`), case-normalized watcher debounce keys, and ready-checked `--open` browser launch
+  - Cross-platform test suite (`tests/test_dazzle.py`) runnable natively on both Linux and Windows
+- [x] **Multi-Provider AI Agent Panel (`agy` & OpenAI `codex`)** (`visual: { type: agent }`, `dazzle/agent.py`):
+  - Launch & steer sessions in a chosen working directory using either **Antigravity (`agy`)** (`--print --output-format stream-json`) or **OpenAI Codex CLI (`codex`)** (`codex exec --json` / `codex exec resume <thread_id> --json`) with live NDJSON streaming, collapsible tool/shell cards, stop controls, and follow-up turns
+  - Provider selector auto-detects installed CLIs (`agy`, `codex`, including Windows `codex.cmd` shims) and supports `default_provider: auto | agy | codex` in `dashboard.yaml`
+  - Local terminal session discovery across Antigravity `ConversationService`, `~/.gemini/antigravity/brain/*/transcript.jsonl`, and `~/.codex/sessions/**/*.jsonl`, with attention badges when waiting for input and one-click resume
+  - Graceful degradation on work machines without either CLI installed
+- [x] **Google Workspace Connector** (`dazzle/sources/google.py`):
+  - Zero-extra-dependency OAuth 2.0 (PKCE + loopback) setup helper (`dazzle --google-auth --client-secret client_secret.json`) with local token storage (`.dazzle/google_token.json`) and automatic refresh
+  - Bidirectional `google_tasks` source (add with `@YYYY-MM-DD` due dates, toggle, edit, delete) sharing the interactive checklist UI
+  - Read sources for `google_sheet` (tabular, URL or ID), `google_doc` (collapsible Markdown sections), and `google_drive` (searchable table with clickable links)
+- [x] **Optional Home-Network Hosting Mode** (`dazzle/auth.py` + `dazzle/app.py`):
+  - When `server.network_access: true`, binds `0.0.0.0` and requires `DAZZLE_PASSWORD` in `.env` (or `server.password`), refusing unauthenticated startup
+  - Protects UI (`/login`), REST API (`401`), and WebSocket (`/ws` code `4401`) with HMAC-signed `HttpOnly` session cookies and a topbar `Lock` sign-out button
 
 ### Quick Commands
 ```bash
-# Run the dashboard
+# Linux / macOS
 .venv/bin/dazzle --config dashboard.yaml --open
-
-# Run automated tests
 .venv/bin/pytest -v
+
+# Windows
+start_dazzle.bat
+.venv\Scripts\pytest -v
+
+# One-time Google OAuth setup
+.venv/bin/dazzle --google-auth --client-secret path/to/client_secret.json
 ```
 
 ---
 
-## 3. Up Next — Phase 2 (AI Agent Workspace, Google Integrations & Home Hosting)
+## 4. Up Next — Phase 3 (Hybrid Visual Editor)
 
-- [ ] **User feedback / polish from trying Phase 1** (adjust layout, styling, or starter config based on real use)
-- [ ] **`agy` AI Agent Panel** (`visual: { type: agent }`):
-  - Launch & steer new `agy` coding sessions in a chosen project directory with live streaming output, tool calls, and interactive follow-ups/approvals (via Antigravity Python SDK / `agy` CLI)
-  - Status list of existing terminal `agy` sessions (via local `ConversationService` / transcripts), with attention badge when waiting for input
-  - Graceful degradation on work machines without `agy` installed
-- [ ] **Google Workspace Connector**:
-  - Shared OAuth setup helper & local token storage
-  - Bidirectional `google_tasks` source (personal To-Dos using the same interactive checklist widget)
-  - `google_doc` / `google_sheet` / `google_drive` read sources
-- [ ] **Optional Home-Network Hosting Mode**:
-  - When `server.network_access: true`, bind `0.0.0.0` and enforce simple password login via `DAZZLE_PASSWORD` in `.env`
-
----
-
-## 4. Future — Phase 3 (Hybrid Visual Editor)
-
+- [ ] Real-world testing & feedback polish on Windows (work) and Linux (home)
 - [ ] In-browser UI for rearranging grid panels, adding/editing sources, and tweaking chart/visual settings
-- [ ] Clean round-trip serialization writing edits back to `dashboard.yaml` (preserving readability)
+- [ ] Clean round-trip serialization writing edits back to `dashboard.yaml` (preserving readability & comments)

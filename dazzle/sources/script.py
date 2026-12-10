@@ -12,11 +12,22 @@ from dazzle.config import SourceConfig, resolve_path
 from dazzle.models import SourcePayload
 
 
+def split_python_spec(spec: str) -> tuple[str, str] | None:
+    """Split 'path/to/file.py:func_name' safely, including Windows drive letters like C:\\..."""
+    if ":" not in spec:
+        return None
+    raw_file, func_name = spec.rsplit(":", 1)
+    if not raw_file.strip() or not func_name.isidentifier():
+        return None
+    return raw_file, func_name
+
+
 def load_python_callable(spec: str, base_dir: Path) -> Callable[..., Any]:
     """Load a Python function from 'path/to/file.py:func_name' (freshly loaded for hot-reload)."""
-    if ":" not in spec:
+    parts = split_python_spec(spec)
+    if parts is None:
         raise ValueError(f"Python plugin spec '{spec}' must use format 'path/to/file.py:function_name'.")
-    raw_file, func_name = spec.rsplit(":", 1)
+    raw_file, func_name = parts
     file_path = resolve_path(raw_file, base_dir)
     if not file_path.exists():
         raise FileNotFoundError(f"Plugin file not found: {file_path}")

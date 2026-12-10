@@ -54,7 +54,7 @@ def fetch_todo_markdown(source_cfg: SourceConfig, base_dir: Path) -> SourcePaylo
         file_path.parent.mkdir(parents=True, exist_ok=True)
         file_path.write_text("# To-Do\n\n", encoding="utf-8")
 
-    text = file_path.read_text(encoding="utf-8")
+    text = file_path.read_text(encoding="utf-8-sig")
     items = _parse_markdown_todos(text)
     open_count = sum(1 for item in items if not item["done"])
     return SourcePayload(
@@ -83,7 +83,9 @@ def mutate_todo_markdown(
         file_path.parent.mkdir(parents=True, exist_ok=True)
         file_path.write_text("# To-Do\n\n", encoding="utf-8")
 
-    lines = file_path.read_text(encoding="utf-8").splitlines()
+    raw_bytes = file_path.read_bytes()
+    newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
+    lines = raw_bytes.decode("utf-8-sig").splitlines()
 
     if action == "toggle":
         line_no = int(payload["line_no"])
@@ -135,5 +137,6 @@ def mutate_todo_markdown(
     else:
         raise ValueError(f"Unsupported todo_markdown action '{action}'.")
 
-    file_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    content = newline.join(lines).rstrip("\r\n") + newline
+    file_path.write_bytes(content.encode("utf-8"))
     return fetch_todo_markdown(source_cfg, base_dir)
