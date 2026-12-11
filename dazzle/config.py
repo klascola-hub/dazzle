@@ -38,6 +38,7 @@ def expand_env_vars(value: Any) -> Any:
     """Recursively expand ${VAR} and ${VAR:-default} placeholders in loaded YAML."""
     if isinstance(value, str):
         def _replace(match: re.Match[str]) -> str:
+            """Substitute a single ${VAR} or ${VAR:-default} regex match from os.environ."""
             var_name = match.group(1)
             default = match.group(2)
             env_val = os.environ.get(var_name)
@@ -62,6 +63,8 @@ def resolve_path(raw_path: str | Path, base_dir: Path) -> Path:
 
 
 class ServerConfig(BaseModel):
+    """HTTP server binding, title, storage, and optional LAN authentication settings."""
+
     title: str = "Dazzle"
     host: str = "127.0.0.1"
     port: int = 8000
@@ -71,6 +74,7 @@ class ServerConfig(BaseModel):
 
     @property
     def effective_host(self) -> str:
+        """Return ``0.0.0.0`` when home-network access is enabled, otherwise ``self.host``."""
         return "0.0.0.0" if self.network_access else self.host
 
 
@@ -89,25 +93,34 @@ class SourceConfig(BaseModel):
 
     @property
     def interval_seconds(self) -> float | None:
+        """Return the polling interval converted to seconds, or ``None`` if disabled."""
         return parse_duration(self.interval)
 
     @property
     def stale_after_seconds(self) -> float | None:
+        """Return the age threshold in seconds after which cached data is marked stale.
+
+        Defaults to 2.5x the polling interval when ``stale_after`` is not explicitly set.
+        """
         if self.stale_after is not None:
             return parse_duration(self.stale_after)
         interval = self.interval_seconds
         return interval * 2.5 if interval is not None else None
 
     def extra_params(self) -> dict[str, Any]:
+        """Return connector-specific YAML keys not declared on the base schema."""
         return dict(self.model_extra or {})
 
 
 class ThresholdConfig(BaseModel):
+    """Warning and alert thresholds used to highlight KPIs, charts, and tabs."""
+
     warn: float | None = None
     alert: float | None = None
     direction: Literal["above", "below"] = "above"
 
     def evaluate(self, value: float | int | None) -> Literal["normal", "warn", "alert"]:
+        """Evaluate a numeric value against configured ``warn`` and ``alert`` thresholds."""
         if value is None:
             return "normal"
         try:
@@ -132,7 +145,7 @@ class VisualConfig(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    type: Literal["chart", "kpi", "table", "checklist", "markdown_card", "html", "agent"]
+    type: Literal["chart", "kpi", "table", "checklist", "markdown_card", "html", "agent", "agent_monitor"]
     # Chart options
     chart_type: Literal["line", "bar", "area", "scatter", "sparkline"] = "line"
     x: str | None = None
@@ -157,15 +170,20 @@ class VisualConfig(BaseModel):
     # HTML / iframe options
     iframe_url: str | None = None
     html: str | None = None
-    # AI Agent panel options (Antigravity `agy` and OpenAI `codex`)
+    # AI Agent & Monitor panel options (Antigravity `agy` and OpenAI `codex`)
     default_provider: Literal["auto", "agy", "codex"] = "auto"
     default_cwd: str | None = None
     default_mode: Literal["plan", "accept-edits", "auto"] = "accept-edits"
     default_model: str | None = None
     show_external_sessions: bool = True
+    read_only: bool = False
+    max_sessions: int = Field(default=8, ge=1, le=50)
+    agent_tab: str | None = None
 
 
 class PanelConfig(BaseModel):
+    """Single grid card binding an optional data source to a visual renderer."""
+
     id: str | None = None
     title: str
     source: str | None = None
@@ -176,23 +194,30 @@ class PanelConfig(BaseModel):
 
 
 class GridConfig(BaseModel):
+    """Viewport-locked grid dimensions (rows x cols) for a dashboard tab."""
+
     rows: int = Field(default=2, ge=1, le=6)
     cols: int = Field(default=2, ge=1, le=6)
 
 
 class TabConfig(BaseModel):
+    """Named dashboard tab containing a grid definition and ordered list of panels."""
+
     name: str
     grid: GridConfig = Field(default_factory=GridConfig)
     panels: list[PanelConfig] = Field(default_factory=list)
 
 
 class DashboardConfig(BaseModel):
+    """Top-level validated schema for ``dashboard.yaml``."""
+
     server: ServerConfig = Field(default_factory=ServerConfig)
     sources: dict[str, SourceConfig] = Field(default_factory=dict)
     tabs: list[TabConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _finalize_panels(self) -> "DashboardConfig":
+        """Auto-generate deterministic panel IDs and verify all panel source references exist."""
         for tab_idx, tab in enumerate(self.tabs):
             for panel_idx, panel in enumerate(tab.panels):
                 if not panel.id:

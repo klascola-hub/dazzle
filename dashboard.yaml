@@ -1,5 +1,6 @@
 # Dazzle Dashboard Configuration (hot-reloaded on save!)
 # Secrets can be placed in a sibling .env file and referenced via ${ENV_VAR}.
+# Full setup instructions for every data source & visual type: docs/SOURCES.md
 
 server:
   title: Dazzle
@@ -9,9 +10,12 @@ server:
 
 sources:
   # Bidirectional Markdown checklist (point this at your OneDrive-synced TODO.md!)
+  # Completed tasks are stamped done:YYYY-MM-DD and shown crossed off through the day
+  # they were completed, then hidden automatically starting the next day.
   work_todos:
     type: todo_markdown
     path: sample_data/TODO.md
+    completed_retention_days: 0
     watch: true
 
   # Folder of project status Markdown files (updated by you or an AI from emails/notes)
@@ -59,6 +63,15 @@ sources:
   #   limit: 15
   #   interval: 15m
   #
+  # # SQL Server via raw ODBC connection string (or use `dsn:` / `server:` + `database:`)
+  # # Requires `pip install pyodbc` and Microsoft ODBC Driver for SQL Server. See docs/SOURCES.md.
+  # work_sql_server:
+  #   type: sql
+  #   connection: "Driver={ODBC Driver 17 for SQL Server};Server=${SQL_SERVER_HOST};Database=${SQL_SERVER_DB};Trusted_Connection=yes;"
+  #   query: "SELECT TOP 50 created_date, open_count FROM dbo.ticket_summary ORDER BY created_date"
+  #   interval: 15m
+  #   record_history: true
+  #
   # open_tickets_sql:
   #   type: sql
   #   connection: ${WORK_DB_URL:-sqlite:///sample_data/demo.db}
@@ -99,16 +112,11 @@ tabs:
             warn: 25
             alert: 35
 
-      - title: Open Tickets
-        source: service_metrics
-        transform: plugins/example_chart.py:latest_open_tickets
+      - title: AI Agent Progress
         visual:
-          type: kpi
-          value_field: value
-          label: Current Open Tickets
-          thresholds:
-            warn: 25
-            alert: 35
+          type: agent_monitor
+          show_external_sessions: true
+          max_sessions: 6
 
   - name: Markets & Plugins
     grid: { rows: 2, cols: 2 }

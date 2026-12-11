@@ -20,8 +20,9 @@ import httpx
 import markdown
 
 from dazzle.config import SourceConfig, resolve_path
-from dazzle.models import SourcePayload
+from dazzle.models import SourcePayload, utc_now_iso
 from dazzle.sources.file import _coerce_value, _render_markdown_sections
+from dazzle.sources.todo_md import parse_retention_days, should_show_completed_task
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -56,15 +57,31 @@ def extract_google_id(raw: str) -> str:
 
 
 def resolve_token_path(params: dict[str, Any], base_dir: Path) -> Path:
+    """Resolve the local OAuth token JSON path from config, env, or default location.
+
+    Args:
+        params: Source YAML extra parameters (may include ``token_path``).
+        base_dir: Directory containing ``dashboard.yaml``.
+
+    Returns:
+        Absolute path to the token file.
+    """
     raw = params.get("token_path") or os.environ.get("DAZZLE_GOOGLE_TOKEN_PATH") or ".dazzle/google_token.json"
     return resolve_path(raw, base_dir)
 
 
 def _save_token_data(token_path: Path, token_data: dict[str, Any]) -> None:
+    """Persist OAuth token data to disk with owner-only permissions on POSIX systems.
+
+    Args:
+        token_path: Destination JSON file path.
+        token_data: Token payload including access/refresh tokens and expiry timestamp.
+    """
     token_path.parent.mkdir(parents=True, exist_ok=True)
     token_path.write_text(json.dumps(token_data, indent=2), encoding="utf-8")
     if os.name != "nt":
         try:
+            # Restrict file permissions to user read/write only since it stores OAuth tokens.
             os.chmod(token_path, 0o600)
         except OSError:
             pass
@@ -114,6 +131,8 @@ def run_google_oauth_setup(
     client_id, client_secret = load_client_credentials(client_secret_path, token_path.parent)
     scope_list = scopes or DEFAULT_GOOGLE_SCOPES
 
+    # Generate PKCE (Proof Key for Code Exchange) verifier and S256 challenge so
+    # Desktop OAuth works securely even without a confidential client secret.
     code_verifier = secrets.token_urlsafe(64)
     digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
     code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
@@ -122,7 +141,10 @@ def run_google_oauth_setup(
     result_box: dict[str, str | None] = {"code": None, "error": None}
 
     class _CallbackHandler(BaseHTTPRequestHandler):
+        """Temporary loopback HTTP handler capturing Google's OAuth redirect code."""
+
         def do_GET(self) -> None:  # noqa: N802
+            """Validate OAuth state and extract the authorization code from query params."""
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             if qs.get("state", [None])[0] != state_token:
@@ -145,6 +167,7 @@ def run_google_oauth_setup(
             self.wfile.write(msg.encode("utf-8"))
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            """Suppress default stderr HTTP request logging during OAuth callback."""
             return None
 
     server = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
@@ -261,6 +284,7 @@ def get_google_access_token(params: dict[str, Any], base_dir: Path) -> str:
 
 
 def _google_headers(token: str) -> dict[str, str]:
+    """Build standard Bearer-authenticated JSON request headers for Google APIs."""
     return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
 
@@ -287,12 +311,26 @@ def _resolve_tasklist(
 
 
 def fetch_google_tasks(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
-    """Fetch personal tasks from Google Tasks into the shared interactive checklist shape."""
+    """Fetch personal tasks from Google Tasks into the shared interactive checklist shape.
+
+    Applies ``completed_retention_days`` (default ``0`` = show completed tasks on
+    the day they were completed, hide older ones) and ``hide_undated_completed``
+    (default ``True``) so completed items automatically age off the list.
+
+    Args:
+        source_cfg: Validated YAML source config for ``google_tasks``.
+        base_dir: Directory containing ``dashboard.yaml``.
+
+    Returns:
+        A ``checklist`` :class:`SourcePayload` with visible tasks and aging counts.
+    """
     params = source_cfg.extra_params()
     token = get_google_access_token(params, base_dir)
     headers = _google_headers(token)
     show_completed = bool(params.get("show_completed", True))
     max_results = int(params.get("max_results", 100))
+    retention_days = parse_retention_days(params, default=0)
+    hide_undated = bool(params.get("hide_undated_completed", True))
 
     with httpx.Client(timeout=15.0) as client:
         tasklist_id, list_title = _resolve_tasklist(client, headers, params)
@@ -309,6 +347,7 @@ def fetch_google_tasks(source_cfg: SourceConfig, base_dir: Path) -> SourcePayloa
         raw_items = resp.json().get("items", [])
 
     items: list[dict[str, Any]] = []
+    hidden_completed = 0
     for task in raw_items:
         title = str(task.get("title") or "").strip()
         if not title:
@@ -316,6 +355,21 @@ def fetch_google_tasks(source_cfg: SourceConfig, base_dir: Path) -> SourcePayloa
         due_raw = task.get("due")
         due_str = str(due_raw)[:10] if due_raw else None
         done = task.get("status") == "completed"
+        completed_raw = task.get("completed")
+        completed_str = str(completed_raw)[:10] if completed_raw else None
+
+        if done:
+            if not show_completed:
+                hidden_completed += 1
+                continue
+            if not should_show_completed_task(
+                str(completed_raw) if completed_raw else None,
+                retention_days=retention_days,
+                hide_undated=hide_undated,
+            ):
+                hidden_completed += 1
+                continue
+
         items.append(
             {
                 "id": str(task["id"]),
@@ -324,6 +378,7 @@ def fetch_google_tasks(source_cfg: SourceConfig, base_dir: Path) -> SourcePayloa
                 "section": list_title,
                 "tags": _TAG_RE.findall(title),
                 "due": due_str,
+                "completed_at": completed_str if done else None,
                 "notes": task.get("notes") or "",
             }
         )
@@ -340,6 +395,8 @@ def fetch_google_tasks(source_cfg: SourceConfig, base_dir: Path) -> SourcePayloa
             "total": len(items),
             "open": open_count,
             "done": len(items) - open_count,
+            "hidden_completed": hidden_completed,
+            "completed_retention_days": retention_days,
         },
     )
 
@@ -384,7 +441,11 @@ def mutate_google_tasks(
                 cur.raise_for_status()
                 mark_done = cur.json().get("status") != "completed"
             patch_body: dict[str, Any] = {"status": "completed" if mark_done else "needsAction"}
-            if not mark_done:
+            # Stamp an RFC 3339 completion timestamp when marking done so retention
+            # filtering immediately recognizes the task as completed today.
+            if mark_done:
+                patch_body["completed"] = utc_now_iso()
+            else:
                 patch_body["completed"] = None
             resp = client.patch(task_url, headers=headers, json=patch_body)
             resp.raise_for_status()
@@ -568,6 +629,7 @@ def fetch_google_doc(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
 
 
 def _friendly_mime(mime_type: str) -> str:
+    """Convert a Google Drive MIME type into a concise human-readable label."""
     mapping = {
         "application/vnd.google-apps.document": "Google Doc",
         "application/vnd.google-apps.spreadsheet": "Google Sheet",

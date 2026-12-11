@@ -13,6 +13,18 @@ from dazzle.models import SourcePayload
 
 
 def _extract_json_path(data: Any, path: str | None) -> Any:
+    """Traverse a dot-separated path (supporting dict keys and numeric list indices).
+
+    Args:
+        data: Parsed JSON root value.
+        path: Dot-delimited selector such as ``"data.quotes"`` or ``"results.0"``.
+
+    Returns:
+        The nested value at *path*, or *data* unchanged when *path* is empty.
+
+    Raises:
+        KeyError: If any segment cannot be resolved against the current node.
+    """
     if not path:
         return data
     current = data
@@ -27,6 +39,16 @@ def _extract_json_path(data: Any, path: str | None) -> Any:
 
 
 def fetch_http_json(source_cfg: SourceConfig, _base_dir: Path) -> SourcePayload:
+    """Fetch a JSON REST endpoint and normalize it into a tabular or metric payload.
+
+    Args:
+        source_cfg: Validated YAML source config (expects ``url``; optional
+            ``headers``, ``params``, ``timeout``, and ``json_path``).
+        _base_dir: Unused workspace directory parameter for uniform connector signature.
+
+    Returns:
+        A ``tabular`` payload when the extracted value is a JSON list, otherwise ``metric``.
+    """
     params = source_cfg.extra_params()
     url = params.get("url")
     if not url:
@@ -51,6 +73,7 @@ def fetch_http_json(source_cfg: SourceConfig, _base_dir: Path) -> SourcePayload:
 
 
 def _strip_ns(tag: str) -> str:
+    """Strip an XML namespace prefix (``{http://...}tag`` -> ``tag``) for RSS/Atom parsing."""
     return tag.split("}", 1)[-1] if "}" in tag else tag
 
 

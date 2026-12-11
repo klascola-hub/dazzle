@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 import httpx
@@ -16,7 +17,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from starlette.websockets import WebSocketDisconnect
 
-from dazzle.agent import AgentManager, _extract_stream_events
+from dazzle.agent import AgentManager, AgentSession, _extract_stream_events
 from dazzle.app import create_app
 from dazzle.charts import build_plotly_figure
 from dazzle.config import SourceConfig, VisualConfig, load_config, parse_duration
@@ -26,6 +27,7 @@ from dazzle.sources import fetch_source, mutate_source
 from dazzle.sources.google import extract_google_id, get_google_access_token
 from dazzle.sources.http import fetch_http_json, fetch_rss
 from dazzle.sources.script import split_python_spec
+from dazzle.sources.sql import build_sql_connection_url
 from dazzle.store import DashboardStore
 
 
@@ -114,9 +116,11 @@ def test_store_cache_offline_fallback_and_history(tmp_path: Path) -> None:
 
 
 def test_todo_markdown_bidirectional(tmp_path: Path) -> None:
+    """Verify Markdown To-Do parsing, bidirectional edits, prose preservation, and done:YYYY-MM-DD stamping."""
+    today_iso = date.today().isoformat()
     todo_file = tmp_path / "TODO.md"
     todo_file.write_text(
-        "# Work\n\nSome intro note.\n\n## Today\n- [ ] Ship feature #eng @2026-12-05\n- [x] Sync with PM\n",
+        f"# Work\n\nSome intro note.\n\n## Today\n- [ ] Ship feature #eng @2026-12-05\n- [x] Sync with PM done:{today_iso}\n",
         encoding="utf-8",
     )
     cfg = SourceConfig(type="todo_markdown", path=str(todo_file))
@@ -126,10 +130,19 @@ def test_todo_markdown_bidirectional(tmp_path: Path) -> None:
     assert payload.data[0]["tags"] == ["eng"]
     assert payload.data[0]["due"] == "2026-12-05"
     assert payload.data[0]["done"] is False
+    assert payload.data[1]["completed_at"] == today_iso
 
-    # Toggle first task
+    # Toggle first task -> stamps done:YYYY-MM-DD and stays visible today
     after_toggle = mutate_source(cfg, "toggle", {"line_no": payload.data[0]["line_no"]}, tmp_path)
     assert after_toggle.data[0]["done"] is True
+    assert after_toggle.data[0]["completed_at"] == today_iso
+    assert f"done:{today_iso}" in todo_file.read_text(encoding="utf-8")
+
+    # Toggle it back to open -> removes the done: stamp cleanly
+    after_uncheck = mutate_source(cfg, "toggle", {"line_no": payload.data[0]["line_no"]}, tmp_path)
+    assert after_uncheck.data[0]["done"] is False
+    assert after_uncheck.data[0]["completed_at"] is None
+    assert f"Ship feature #eng @2026-12-05\n" in todo_file.read_text(encoding="utf-8")
 
     # Add a new task under Today
     after_add = mutate_source(cfg, "add", {"text": "Check SQL latency #ops", "section": "Today"}, tmp_path)
@@ -144,6 +157,64 @@ def test_todo_markdown_bidirectional(tmp_path: Path) -> None:
     added_line = next(item["line_no"] for item in after_add.data if "Check SQL latency" in item["text"])
     after_del = mutate_source(cfg, "delete", {"line_no": added_line}, tmp_path)
     assert len(after_del.data) == 2
+
+
+def test_todo_markdown_completed_aging_policies(tmp_path: Path) -> None:
+    """Verify completed tasks stay crossed off on completion day and hide on subsequent days."""
+    today = date.today()
+    yesterday = (today - timedelta(days=1)).isoformat()
+    three_days_ago = (today - timedelta(days=3)).isoformat()
+    today_iso = today.isoformat()
+
+    todo_file = tmp_path / "TODO.md"
+    todo_file.write_text(
+        "\n".join(
+            [
+                "# Tasks",
+                "- [ ] Open task",
+                f"- [x] Finished today done:{today_iso}",
+                f"- [x] Finished yesterday done:{yesterday}",
+                f"- [x] Finished earlier @done({three_days_ago})",
+                "- [x] Legacy undated done task",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Default retention (0 days): show open + completed today; hide older & undated completed
+    default_payload = fetch_source(SourceConfig(type="todo_markdown", path=str(todo_file)), tmp_path)
+    texts = [item["text"] for item in default_payload.data]
+    assert texts == ["Open task", "Finished today"]
+    assert default_payload.meta["hidden_completed"] == 3
+
+    # Keep completed tasks for 2 extra days: yesterday stays visible, 3-days-ago stays hidden
+    keep2_payload = fetch_source(
+        SourceConfig(type="todo_markdown", path=str(todo_file), completed_retention_days=2),
+        tmp_path,
+    )
+    assert [item["text"] for item in keep2_payload.data] == ["Open task", "Finished today", "Finished yesterday"]
+    assert keep2_payload.meta["hidden_completed"] == 2
+
+    # Allow undated completed tasks when explicitly requested
+    undated_payload = fetch_source(
+        SourceConfig(
+            type="todo_markdown",
+            path=str(todo_file),
+            completed_retention_days=0,
+            hide_undated_completed=False,
+        ),
+        tmp_path,
+    )
+    assert "Legacy undated done task" in [item["text"] for item in undated_payload.data]
+
+    # Disable aging completely with completed_retention_days: "all"
+    all_payload = fetch_source(
+        SourceConfig(type="todo_markdown", path=str(todo_file), completed_retention_days="all"),
+        tmp_path,
+    )
+    assert len(all_payload.data) == 5
+    assert all_payload.meta["hidden_completed"] == 0
 
 
 def test_file_sources_csv_json_xlsx_and_markdown_dir(tmp_path: Path) -> None:
@@ -212,6 +283,71 @@ def test_sql_and_script_sources(tmp_path: Path) -> None:
     shell_payload = fetch_source(shell_cfg, tmp_path)
     assert shell_payload.shape == "metric"
     assert shell_payload.data == {"ok": True}
+
+
+def test_sql_server_and_odbc_connection_builders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify SQL Server raw ODBC strings, DSNs, structured fields, and missing-driver errors."""
+    # 1. Auto-detected raw ODBC string in `connection:`
+    url_raw = build_sql_connection_url(
+        {
+            "connection": "Driver={ODBC Driver 17 for SQL Server};Server=sql01.corp;Database=Ops;Trusted_Connection=yes;"
+        },
+        tmp_path,
+    )
+    assert url_raw.startswith("mssql+pyodbc:///?odbc_connect=")
+    assert "ODBC+Driver+17+for+SQL+Server" in url_raw
+    assert "Trusted_Connection%3Dyes" in url_raw
+
+    # 2. Explicit `odbc_connect:` with custom dialect
+    url_odbc = build_sql_connection_url(
+        {"odbc_connect": "DSN=Warehouse;UID=reader;", "dialect": "mssql"},
+        tmp_path,
+    )
+    assert url_odbc.startswith("mssql+pyodbc:///?odbc_connect=")
+    assert "DSN%3DWarehouse" in url_odbc
+
+    # 3. Named ODBC DSN with credentials containing special characters
+    url_dsn = build_sql_connection_url(
+        {"dsn": "CorpAnalytics", "username": "svc_dash", "password": "p;a}s s"},
+        tmp_path,
+    )
+    assert url_dsn.startswith("mssql+pyodbc:///?odbc_connect=")
+    assert "DSN%3DCorpAnalytics" in url_dsn
+    # Special characters in PWD are wrapped in braces with `}` doubled as `}}`.
+    assert "PWD%3D%7Bp%3Ba%7D%7Ds+s%7D" in url_dsn
+
+    # 4. Structured SQL Server fields (server + port + Windows Auth + TLS flags)
+    url_struct = build_sql_connection_url(
+        {
+            "server": "sql01.corp.local",
+            "port": 1433,
+            "database": "OpsDB",
+            "driver": "ODBC Driver 18 for SQL Server",
+            "trusted_connection": True,
+            "encrypt": True,
+            "trust_server_certificate": True,
+            "timeout": 10,
+        },
+        tmp_path,
+    )
+    assert url_struct.startswith("mssql+pyodbc:///?odbc_connect=")
+    assert "SERVER%3Dsql01.corp.local%2C1433" in url_struct
+    assert "DATABASE%3DOpsDB" in url_struct
+    assert "TrustServerCertificate%3Dyes" in url_struct
+    assert "Connection+Timeout%3D10" in url_struct
+
+    # 5. Helpful RuntimeError if `pyodbc` is not installed
+    def _raise_missing_pyodbc(*_args, **_kwargs):
+        raise ModuleNotFoundError("No module named 'pyodbc'", name="pyodbc")
+
+    monkeypatch.setattr("dazzle.sources.sql.create_engine", _raise_missing_pyodbc)
+    with pytest.raises(RuntimeError, match="pip install pyodbc"):
+        fetch_source(
+            SourceConfig(type="sql", dsn="CorpAnalytics", query="SELECT 1"),
+            tmp_path,
+        )
 
 
 def test_http_json_and_rss_sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -319,13 +455,22 @@ def test_fastapi_app_end_to_end() -> None:
         assert len(overview_panels[1]["data"]["documents"]) == 2
         assert overview_panels[2]["visual_type"] == "chart"
         assert len(overview_panels[2]["figure"]["data"]) == 2
-        assert overview_panels[3]["visual_type"] == "kpi"
-        assert overview_panels[3]["kpi"]["value"] == 19
+        assert overview_panels[3]["visual_type"] == "agent_monitor"
+        assert overview_panels[3]["data"]["read_only"] is True
+        assert "providers" in overview_panels[3]["data"]
 
-        # Agent tab present and exposes status metadata
+        # Agent tab present and exposes interactive (non-read-only) status metadata
         agent_panel = snap["tabs"][2]["panels"][0]
         assert agent_panel["visual_type"] == "agent"
+        assert agent_panel["data"]["read_only"] is False
         assert "available" in agent_panel["data"]
+
+        # Verify AgentSession.to_summary() exposes live event progress preview for monitors
+        demo_sess = AgentSession(id="s1", title="Run suite", cwd=str(repo_root))
+        demo_sess.events.append({"kind": "tool_call", "name": "pytest"})
+        summary = demo_sess.to_summary()
+        assert summary["last_event_kind"] == "tool_call"
+        assert "pytest" in summary["last_event_text"]
 
         # WebSocket connects cleanly
         with client.websocket_connect("/ws") as ws:
@@ -603,9 +748,12 @@ def test_google_workspace_connectors_and_token_refresh(
         encoding="utf-8",
     )
 
+    today_iso = date.today().isoformat()
+    old_iso = (date.today() - timedelta(days=5)).isoformat()
     tasks_state = [
         {"id": "t1", "title": "Buy groceries #home", "status": "needsAction", "due": "2026-12-15T00:00:00.000Z"},
-        {"id": "t2", "title": "File taxes", "status": "completed"},
+        {"id": "t2", "title": "File taxes", "status": "completed", "completed": f"{today_iso}T12:00:00.000Z"},
+        {"id": "t_old", "title": "Old completed task", "status": "completed", "completed": f"{old_iso}T12:00:00.000Z"},
     ]
 
     class _MockResp:
@@ -700,11 +848,13 @@ def test_google_workspace_connectors_and_token_refresh(
     assert tok == "fresh-token"
     assert json.loads(token_file.read_text(encoding="utf-8"))["access_token"] == "fresh-token"
 
-    # Google Tasks fetch + add + toggle + delete
+    # Google Tasks fetch + aging + add + toggle + delete
     gt_cfg = SourceConfig(type="google_tasks", token_path=str(token_file))
     p = fetch_source(gt_cfg, tmp_path)
     assert p.shape == "checklist"
+    # Open task + task completed today are visible; 5-day-old completed task is hidden
     assert len(p.data) == 2
+    assert p.meta["hidden_completed"] == 1
     assert p.data[0]["due"] == "2026-12-15"
 
     p_added = mutate_source(gt_cfg, "add", {"text": "Book flights @2026-12-20"}, tmp_path)

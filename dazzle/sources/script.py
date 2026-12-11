@@ -78,6 +78,23 @@ def coerce_to_payload(result: Any, default_meta: dict[str, Any] | None = None) -
 
 
 def fetch_shell(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
+    """Execute a local shell command and wrap its stdout into a typed payload.
+
+    In ``format: auto`` mode (default), valid JSON output is parsed into a
+    ``tabular`` or ``metric`` payload; otherwise plain stdout is wrapped as a
+    Markdown card.
+
+    Args:
+        source_cfg: Validated YAML source config (expects ``command``; optional
+            ``cwd``, ``format``, and ``timeout``).
+        base_dir: Directory containing ``dashboard.yaml``.
+
+    Returns:
+        Normalized :class:`SourcePayload` from the command output.
+
+    Raises:
+        RuntimeError: If the subprocess exits with a non-zero return code.
+    """
     params = source_cfg.extra_params()
     command = params.get("command")
     if not command:
@@ -115,6 +132,15 @@ def fetch_shell(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
 
 
 def fetch_python_plugin(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
+    """Load and execute a user-defined Python source function (``file.py:func``).
+
+    Args:
+        source_cfg: Validated YAML source config (expects ``module`` or ``callable``).
+        base_dir: Directory containing ``dashboard.yaml``.
+
+    Returns:
+        Normalized :class:`SourcePayload` coerced from the plugin function's return value.
+    """
     params = source_cfg.extra_params()
     spec = params.get("module") or params.get("callable")
     if not spec:

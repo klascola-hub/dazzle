@@ -28,13 +28,16 @@ class _ChangeHandler(FileSystemEventHandler):
     """Debounced watchdog handler that forwards file changes onto the asyncio loop."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop, callback: Callable[[Path], Awaitable[None]]) -> None:
+        """Bind the watchdog handler to an asyncio event loop and async change callback."""
         self._loop = loop
         self._callback = callback
         self._last_seen: dict[str, float] = {}
 
     def _dispatch(self, raw_path: str | bytes) -> None:
+        """Debounce rapid filesystem events (250ms per path) and schedule the async callback."""
         path = Path(raw_path.decode() if isinstance(raw_path, bytes) else raw_path).resolve()
         now = time.monotonic()
+        # Normalize case so Windows editors emitting mixed-case paths still debounce properly.
         key = os.path.normcase(str(path))
         if now - self._last_seen.get(key, 0.0) < 0.25:
             return
@@ -43,14 +46,17 @@ class _ChangeHandler(FileSystemEventHandler):
             asyncio.run_coroutine_threadsafe(self._callback(path), self._loop)
 
     def on_modified(self, event: FileSystemEvent) -> None:
+        """Forward non-directory file modification events to the debounced dispatcher."""
         if not event.is_directory:
             self._dispatch(event.src_path)
 
     def on_created(self, event: FileSystemEvent) -> None:
+        """Forward newly created file events (e.g., atomic save temp-file swaps)."""
         if not event.is_directory:
             self._dispatch(event.src_path)
 
     def on_moved(self, event: FileSystemEvent) -> None:
+        """Forward moved/renamed destination file events (used by atomic editors and OneDrive)."""
         if not event.is_directory and getattr(event, "dest_path", None):
             self._dispatch(event.dest_path)
 
@@ -59,6 +65,7 @@ class DashboardEngine:
     """Coordinates config hot-reload, background polling, file watching, and panel rendering."""
 
     def __init__(self, config_path: str | Path) -> None:
+        """Load the initial ``dashboard.yaml``, open SQLite storage, and create the agent manager."""
         self.config_path = Path(config_path).expanduser().resolve()
         self.config, self.base_dir = load_config(self.config_path)
         db_file = resolve_path(self.config.server.db_path, self.base_dir)
@@ -77,13 +84,16 @@ class DashboardEngine:
     # --- Lifecycle -----------------------------------------------------------------
 
     async def start(self) -> None:
+        """Start background source polling tasks and the watchdog filesystem observer."""
         self._loop = asyncio.get_running_loop()
         self._start_schedulers()
         self._start_watcher()
 
     async def stop(self) -> None:
+        """Gracefully close WebSocket subscribers, agent subprocesses, schedulers, and SQLite."""
         for queue in list(self._subscribers):
             try:
+                # Sentinel None signals open WebSocket loops to terminate cleanly on shutdown.
                 queue.put_nowait(None)  # type: ignore[arg-type]
             except asyncio.QueueFull:
                 pass
@@ -93,17 +103,21 @@ class DashboardEngine:
         self.store.close()
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        """Register a new WebSocket client event queue and return it."""
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
         self._subscribers.add(queue)
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        """Remove a disconnected WebSocket client queue from the broadcast set."""
         self._subscribers.discard(queue)
 
     async def broadcast(self, event: dict[str, Any]) -> None:
+        """Push a JSON event to all connected WebSocket clients, dropping oldest if backlogged."""
         for queue in list(self._subscribers):
             if queue.full():
                 try:
+                    # Drop the oldest queued event so slow clients never stall live broadcasts.
                     queue.get_nowait()
                 except asyncio.QueueEmpty:
                     pass
@@ -115,6 +129,7 @@ class DashboardEngine:
     # --- Scheduling & File Watching ------------------------------------------------
 
     def _start_schedulers(self) -> None:
+        """Spawn one background refresh task per configured data source."""
         for source_id, source_cfg in self.config.sources.items():
             self._source_locks.setdefault(source_id, asyncio.Lock())
             task = asyncio.create_task(
@@ -124,6 +139,7 @@ class DashboardEngine:
             self._tasks.append(task)
 
     async def _stop_schedulers(self) -> None:
+        """Cancel and await all active source polling tasks."""
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -131,6 +147,7 @@ class DashboardEngine:
         self._tasks.clear()
 
     async def _source_loop(self, source_id: str, source_cfg: SourceConfig) -> None:
+        """Fetch *source_id* immediately on startup, then repeat on its configured interval."""
         await self.refresh_source(source_id)
         interval = source_cfg.interval_seconds
         if not interval:
@@ -140,6 +157,7 @@ class DashboardEngine:
             await self.refresh_source(source_id)
 
     def _start_watcher(self) -> None:
+        """Watch ``dashboard.yaml``, watched source files/folders, and referenced Python plugins."""
         if self._loop is None:
             return
         self._watched_sources.clear()
@@ -183,12 +201,14 @@ class DashboardEngine:
         self._observer = observer
 
     def _stop_watcher(self) -> None:
+        """Stop and join the watchdog filesystem observer thread if running."""
         if self._observer is not None:
             self._observer.stop()
             self._observer.join(timeout=2)
             self._observer = None
 
     async def _handle_file_change(self, changed_path: Path) -> None:
+        """Route a changed file path to config reload, plugin refresh, or source refresh."""
         if changed_path == self.config_path:
             await self.reload_config()
             return
@@ -242,6 +262,7 @@ class DashboardEngine:
     # --- Source Execution & Mutations ----------------------------------------------
 
     def _apply_transform(self, payload: SourcePayload, transform_spec: str | None) -> SourcePayload:
+        """Run an optional Python transform plugin against *payload* and re-wrap the result."""
         if not transform_spec:
             return payload
         fn = load_python_callable(transform_spec, self.base_dir)
@@ -249,6 +270,7 @@ class DashboardEngine:
         return coerce_to_payload(transformed, payload.meta)
 
     async def refresh_source(self, source_id: str) -> SourceState:
+        """Fetch *source_id* on a worker thread, retry transient file locks, and cache result."""
         source_cfg = self.config.sources.get(source_id)
         if source_cfg is None:
             raise KeyError(f"Unknown source '{source_id}'")
@@ -257,6 +279,7 @@ class DashboardEngine:
         async with lock:
             try:
                 payload = None
+                # Retry briefly on PermissionError to survive transient OneDrive/Excel locks on Windows.
                 for attempt in range(3):
                     try:
                         payload = await asyncio.to_thread(fetch_source, source_cfg, self.base_dir)
@@ -284,6 +307,7 @@ class DashboardEngine:
         return state
 
     async def refresh_all(self) -> None:
+        """Concurrently refresh every configured data source."""
         await asyncio.gather(*(self.refresh_source(sid) for sid in self.config.sources))
 
     async def apply_source_action(
@@ -292,6 +316,7 @@ class DashboardEngine:
         action: str,
         action_payload: dict[str, Any],
     ) -> SourceState:
+        """Execute a serialized write-back action on *source_id* and broadcast the updated state."""
         source_cfg = self.config.sources.get(source_id)
         if source_cfg is None:
             raise KeyError(f"Unknown source '{source_id}'")
@@ -314,6 +339,7 @@ class DashboardEngine:
     # --- Panel Rendering -----------------------------------------------------------
 
     def _compute_freshness_status(self, source_id: str, state: SourceState | None) -> str:
+        """Determine whether a source is ``ok``, ``stale``, ``error``, or ``pending``."""
         if state is None:
             return "pending"
         if state.status in {"error", "stale", "pending"}:
@@ -331,6 +357,7 @@ class DashboardEngine:
         return "ok"
 
     def _extract_numeric_value(self, data: Any, field: str | None) -> Any:
+        """Pull a single scalar value from a metric dict or the latest row of a tabular list."""
         if isinstance(data, dict):
             if field and field in data:
                 return data[field]
@@ -365,14 +392,14 @@ class DashboardEngine:
             "kpi": None,
         }
 
-        # Static HTML / iframe / agent panel without a data source
+        # Static HTML / iframe / agent / agent_monitor panel without a data source
         if not panel.source:
             if visual.type == "html":
                 base_panel["data"] = {
                     "html": visual.html or "",
                     "iframe_url": visual.iframe_url,
                 }
-            elif visual.type == "agent":
+            elif visual.type in {"agent", "agent_monitor"}:
                 default_cwd = (
                     str(resolve_path(visual.default_cwd, self.base_dir))
                     if visual.default_cwd
@@ -387,6 +414,9 @@ class DashboardEngine:
                     "default_mode": visual.default_mode,
                     "default_model": visual.default_model,
                     "show_external_sessions": visual.show_external_sessions,
+                    "read_only": visual.read_only or visual.type == "agent_monitor",
+                    "max_sessions": visual.max_sessions,
+                    "agent_tab": visual.agent_tab,
                 }
             return base_panel
 

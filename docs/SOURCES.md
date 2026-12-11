@@ -1,0 +1,510 @@
+# Dazzle Data Source & Panel Setup Guide
+
+This guide explains how to configure every built-in Dazzle data source and visual panel directly from `dashboard.yaml`—without needing to read the Python source code.
+
+> **Tip:** Dazzle hot-reloads `dashboard.yaml` whenever you save it. If a source fails to load (for example, while off a corporate VPN), Dazzle keeps showing the last cached snapshot with a **Stale / Cached** badge. You can inspect raw cached data and error messages at `http://127.0.0.1:8000/api/sources`.
+
+---
+
+## Table of Contents
+
+1. [Common Source Settings & Secrets](#1-common-source-settings--secrets)
+2. [To-Do & Checklist Sources](#2-to-do--checklist-sources)
+   - [`todo_markdown`](#todo_markdown-bidirectional-markdown-checklist)
+   - [`google_tasks`](#google_tasks-bidirectional-google-tasks)
+3. [Google Workspace Sources](#3-google-workspace-sources)
+   - [One-Time Google OAuth Setup](#one-time-google-oauth-setup)
+   - [`google_sheet`](#google_sheet)
+   - [`google_doc`](#google_doc)
+   - [`google_drive`](#google_drive)
+4. [Local & Shared-Drive Files](#4-local--shared-drive-files)
+   - [`markdown_file`](#markdown_file)
+   - [`file`](#file-csv-excel-json-html-text)
+5. [SQL Databases (Including SQL Server & ODBC)](#5-sql-databases-including-sql-server--odbc)
+   - [`sql`](#sql)
+6. [Web APIs, Feeds & Custom Code](#6-web-apis-feeds--custom-code)
+   - [`http_json` / `http`](#http_json--http)
+   - [`rss`](#rss)
+   - [`shell` / `script`](#shell--script)
+   - [`python`](#python)
+7. [Visual Panel Reference (Including Read-Only AI Monitor)](#7-visual-panel-reference)
+
+---
+
+## 1. Common Source Settings & Secrets
+
+Every entry under `sources:` in `dashboard.yaml` accepts these common keys in addition to its source-specific settings:
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `type` | *(required)* | Connector type (see sections below). |
+| `interval` | `null` | Background refresh schedule such as `30s`, `5m`, `1h`, `1d`, or numeric seconds. Omit if you only want file-watch or manual refresh. |
+| `watch` | `false` | When `true`, automatically refreshes whenever the local file/folder (or Python plugin file) changes on disk. |
+| `record_history` | `false` | When `true`, appends each successful fetch to SQLite history so KPIs get deltas/sparklines and charts can plot trends over time. |
+| `history_limit` | `500` | Maximum historical snapshots retained per source in SQLite. |
+| `stale_after` | `2.5 × interval` | Duration (e.g., `30m`) after which cached data displays a **Stale / Cached** badge if not refreshed. |
+| `transform` | `null` | Optional Python transform function (`plugins/my_plugin.py:transform_fn`) applied to fetched data before caching. |
+
+### Keeping Passwords & Tokens Out of `dashboard.yaml`
+
+Create a `.env` file in the same folder as `dashboard.yaml`:
+
+```env
+SQL_SERVER_HOST=sql01.corp.local
+SQL_USER=readonly_user
+SQL_PASS=super-secret-password
+API_TOKEN=tok_abc123
+```
+
+Reference those values in `dashboard.yaml` with `${VAR}` or `${VAR:-fallback_default}`:
+
+```yaml
+headers:
+  Authorization: "Bearer ${API_TOKEN}"
+```
+
+---
+
+## 2. To-Do & Checklist Sources
+
+Both `todo_markdown` and `google_tasks` share Dazzle's interactive `checklist` visual panel (add, check off, delete, filter by `All` / `Open` / `Done`).
+
+### `todo_markdown` (Bidirectional Markdown Checklist)
+
+Reads and edits a standard Markdown file directly—ideal for a OneDrive-synced `TODO.md` on a work laptop. Surrounding prose, Windows `CRLF` line endings, and UTF-8 BOMs are preserved.
+
+**Markdown syntax supported:**
+- `## Section Name` headings group tasks visually.
+- `- [ ] Task text` (open) and `- [x] Task text` (completed).
+- `#tag` inline tags (e.g., `#planning`, `#infra`).
+- `due:YYYY-MM-DD` or `@YYYY-MM-DD` due dates.
+- `done:YYYY-MM-DD` completion dates (automatically added by Dazzle when you check a task off, and removed if you uncheck it; `@done(YYYY-MM-DD)` and `✅ YYYY-MM-DD` are also recognized).
+
+**Completed-task aging:** By default (`completed_retention_days: 0`), a task you check off stays visible and crossed off for the rest of the calendar day it was completed, then hides automatically starting the next day (the completed line stays safely recorded in your `.md` file).
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `path` | Yes | — | Path to your `.md` file (relative to `dashboard.yaml`, `~`, or absolute, e.g., `C:/Users/you/OneDrive/TODO.md`). Created automatically if missing. |
+| `watch` | No | `false` | Set `true` to live-reload edits made in VS Code, Notepad, or OneDrive. |
+| `completed_retention_days` | No | `0` | Days *after* the completion date to keep completed tasks visible. `0` = visible on completion day only; `3` = visible for 3 extra days; `null` or `"all"` = always show all completed tasks. |
+| `hide_undated_completed` | No | `true` | When aging is enabled, hides older `[x]` tasks that have no `done:YYYY-MM-DD` date stamp. Set `false` to keep undated completed items visible. |
+
+```yaml
+sources:
+  work_todos:
+    type: todo_markdown
+    path: "~/OneDrive/Notes/TODO.md"
+    watch: true
+    completed_retention_days: 0
+    hide_undated_completed: true
+```
+
+---
+
+### `google_tasks` (Bidirectional Google Tasks)
+
+Connects to a Google Tasks list so you can add, check off, and delete personal tasks from Dazzle. Uses the same completion-date aging as `todo_markdown` via Google Tasks' built-in `completed` timestamp.
+
+**Prerequisites:** Complete [One-Time Google OAuth Setup](#one-time-google-oauth-setup).
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `tasklist` | No | `"@default"` | Google Tasklist ID (leave `"@default"` for your primary My Tasks list). |
+| `tasklist_name` | No | `null` | Look up a list by its human title (e.g., `"Personal"` or `"Errands"`) instead of an ID. |
+| `section` | No | list title | Custom section header displayed above tasks in the checklist panel. |
+| `show_completed` | No | `true` | Whether to request completed tasks from Google Tasks at all. |
+| `completed_retention_days` | No | `0` | `0` = show tasks completed today crossed off, hide older completed tasks; `null` or `"all"` = show all completed tasks. |
+| `hide_undated_completed` | No | `true` | Hide completed tasks that lack a `completed` timestamp when aging is enabled. |
+| `max_results` | No | `100` | Maximum tasks fetched per request. |
+| `token_path` | No | `.dazzle/google_token.json` | Override OAuth token file path. |
+
+```yaml
+sources:
+  personal_todos:
+    type: google_tasks
+    tasklist_name: "Personal"
+    completed_retention_days: 0
+    interval: 5m
+```
+
+---
+
+## 3. Google Workspace Sources
+
+### One-Time Google OAuth Setup
+
+All four Google sources (`google_tasks`, `google_sheet`, `google_doc`, `google_drive`) share a single local OAuth token with automatic refresh:
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/), create (or select) a project, and enable the APIs you plan to use:
+   - **Google Tasks API**
+   - **Google Sheets API**
+   - **Google Docs API**
+   - **Google Drive API**
+2. Under **APIs & Services → Credentials**, create an **OAuth client ID** with application type **Desktop app**, and download the JSON file as `client_secret.json`.
+   *(If your OAuth consent screen is in Testing mode, add your Google account under Test Users.)*
+3. Run the Dazzle setup helper once:
+   ```bash
+   # Linux / macOS
+   .venv/bin/dazzle --google-auth --client-secret path/to/client_secret.json
+
+   # Windows
+   .venv\Scripts\dazzle --google-auth --client-secret path\to\client_secret.json
+   ```
+4. Approve access in your browser. Dazzle saves the refreshable token to `.dazzle/google_token.json` (permissions `0600` on Linux/macOS).
+
+---
+
+### `google_sheet`
+
+Reads a cell range from a Google Sheet into tabular rows (use with `table`, `chart`, or `kpi` visuals). Numeric strings are automatically converted to numbers.
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `spreadsheet_id` (or `url`) | Yes | — | Full Google Sheets URL or bare spreadsheet ID. |
+| `range` (or `sheet`) | No | `"Sheet1"` | A1 notation range such as `"Budget!A1:E50"` or a tab name. |
+| `has_header` | No | `true` | Treat the first row as column names. If `false`, columns are named `col_0`, `col_1`, ... |
+| `token_path` | No | `.dazzle/google_token.json` | Custom OAuth token file path. |
+
+```yaml
+sources:
+  monthly_budget:
+    type: google_sheet
+    spreadsheet_id: "https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit"
+    range: "Summary!A1:D50"
+    interval: 15m
+```
+
+---
+
+### `google_doc`
+
+Reads a Google Doc (including headings, bullet lists, and tables) and renders it as a collapsible `markdown_card` panel.
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `document_id` (or `url`) | Yes | — | Full Google Docs URL or bare document ID. |
+| `token_path` | No | `.dazzle/google_token.json` | Custom OAuth token file path. |
+
+```yaml
+sources:
+  weekly_notes:
+    type: google_doc
+    document_id: "https://docs.google.com/document/d/YOUR_DOC_ID/edit"
+    interval: 15m
+```
+
+---
+
+### `google_drive`
+
+Lists or searches Google Drive files into a searchable `table` with clickable `Open ↗` links.
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `folder_id` | No | `null` | Limit results to files inside a specific folder (full folder URL or folder ID). |
+| `query` | No | `null` | Additional [Google Drive search query](https://developers.google.com/drive/api/guides/search-files) filter (e.g., `"name contains 'Q4'"`). `trashed = false` is always applied. |
+| `limit` | No | `25` | Maximum number of files returned. |
+| `order_by` | No | `"modifiedTime desc"` | Drive API `orderBy` expression. |
+| `token_path` | No | `.dazzle/google_token.json` | Custom OAuth token file path. |
+
+```yaml
+sources:
+  recent_drive_files:
+    type: google_drive
+    folder_id: "https://drive.google.com/drive/folders/YOUR_FOLDER_ID"
+    limit: 20
+    interval: 15m
+```
+
+---
+
+## 4. Local & Shared-Drive Files
+
+### `markdown_file`
+
+Reads either a single `.md`/`.txt` file **or** a folder of Markdown files (great for monitored project status cards).
+
+**Optional YAML frontmatter** at the top of any `.md` file automatically renders status pills:
+```markdown
+---
+title: Project Atlas
+status: On Track       # Green: On Track/OK | Amber: At Risk/Warn | Red: Blocked/Delayed
+owner: Alex
+priority: High
+updated: 2026-12-10
+---
+
+## Current Milestone
+- Shipped Phase 2 connectors
+
+## Risks
+- Waiting on SQL Server firewall approval
+```
+Level-2 headings (`## ...`) become collapsible sections when `visual: { type: markdown_card, collapsible: true }`.
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `path` | Yes | — | Path to a single `.md` file or a directory of files. |
+| `glob` | No | `"*.md"` | Filename pattern used when `path` is a directory. |
+| `watch` | No | `false` | Set `true` to live-reload when files are edited or added. |
+
+```yaml
+sources:
+  projects:
+    type: markdown_file
+    path: sample_data/projects
+    glob: "*.md"
+    watch: true
+```
+
+---
+
+### `file` (CSV, Excel, JSON, HTML, Text)
+
+Reads a local or mounted network/OneDrive file and infers its format from the extension.
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `path` | Yes | — | File path (supports relative paths, `~`, Windows drive letters `Z:/Reports/kpi.xlsx`, or UNC paths `//fileserver/share/data.csv`). |
+| `format` | No | file extension | Override auto-detection: `csv`, `xlsx`, `xlsm`, `json`, `md`, `html`, or `txt`. |
+| `sheet` | No | active sheet | Excel worksheet name (for `.xlsx` / `.xlsm` files). |
+| `watch` | No | `false` | Live-reload on save (with automatic retry for brief Windows/Excel/OneDrive file locks). |
+
+```yaml
+sources:
+  quarterly_excel:
+    type: file
+    path: "C:/Users/you/OneDrive/Reports/service_metrics.xlsx"
+    sheet: "Weekly"
+    watch: true
+```
+
+---
+
+## 5. SQL Databases (Including SQL Server & ODBC)
+
+### `sql`
+
+Runs any `SELECT` query through SQLAlchemy and returns tabular rows (or a single metric object when `shape: metric`).
+
+#### Prerequisites by Database Engine
+
+| Database | Python Driver Package | System Driver Required? |
+| :--- | :--- | :--- |
+| **SQLite** | Built into Python (none needed) | No |
+| **SQL Server / ODBC** | `pyodbc` (`pip install pyodbc` or `pip install -e ".[mssql]"`) | **Yes** — [Microsoft ODBC Driver 17 or 18 for SQL Server](https://learn.microsoft.com/en-us/sql/connect/odbc/download-odbc-driver-for-sql-server) (usually pre-installed on Windows corporate laptops; on Linux install `msodbcsql18` + `unixodbc`) |
+| **PostgreSQL** | `psycopg[binary]` (`pip install "psycopg[binary]"`) | No |
+| **MySQL / MariaDB** | `pymysql` (`pip install pymysql`) | No |
+
+> **Tip (Windows — check installed ODBC drivers):** Run `Get-OdbcDriver | Select-Object Name` in PowerShell or open **ODBC Data Sources (64-bit)** from the Start menu to see your exact driver name and any pre-configured System/User DSNs.
+
+#### Parameters
+
+Provide `query` plus **one** of the four connection styles below (`connection`, `odbc_connect`, `dsn`, or `server`):
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `query` | Yes | — | SQL query to execute. Supports named bind parameters like `:days`. |
+| `params` | No | `{}` | Dictionary of named query parameters (safe against SQL injection). |
+| `shape` | No | `"tabular"` | Set `"metric"` if the query returns a single summary row for a `kpi` panel. |
+| `connection` | One of 4 | — | Either a standard SQLAlchemy URL (`sqlite:///...`, `postgresql+psycopg://...`, `mssql+pyodbc://...`) **or** a raw ODBC connection string (`Driver={...};Server=...;`). |
+| `odbc_connect` | One of 4 | — | Explicit raw ODBC connection string (auto-URL-encoded for `pyodbc`). |
+| `dsn` | One of 4 | — | Name of an existing Windows/Linux ODBC Data Source Name (DSN). |
+| `server` (or `host`) | One of 4 | — | SQL Server hostname or instance (e.g., `sql01.corp.local` or `HOST\SQLEXPRESS`). |
+| `port` | No | `null` | Optional SQL Server port (appended as `server,port` in ODBC format). |
+| `database` | No | `null` | Database name (used with `server` or `dsn`). |
+| `driver` | No | `"ODBC Driver 17 for SQL Server"` | ODBC driver name (used with `server`). |
+| `trusted_connection` (or `windows_auth`) | No | `false` | Set `true` for Windows Integrated Authentication (SSPI / Active Directory). |
+| `username` / `password` | No | `null` | SQL login credentials (always store in `.env` and pass via `${SQL_USER}` / `${SQL_PASS}`). |
+| `encrypt` | No | `null` | ODBC `Encrypt` setting (`true`, `false`, `"optional"`, `"mandatory"`). |
+| `trust_server_certificate` | No | `null` | Set `true` if using ODBC Driver 18 against an internal SQL Server with a self-signed certificate. |
+| `dialect` | No | `"mssql"` | SQLAlchemy dialect used with `odbc_connect`, `dsn`, or `server` (change only if using ODBC for another database). |
+| `timeout` | No | `null` | Optional ODBC `Connection Timeout` in seconds. |
+
+#### Examples
+
+**Option 1 — SQL Server via raw ODBC connection string (Windows Integrated Auth):**
+```yaml
+sources:
+  sql_server_tickets:
+    type: sql
+    connection: "Driver={ODBC Driver 17 for SQL Server};Server=${SQL_SERVER_HOST};Database=OpsDB;Trusted_Connection=yes;"
+    query: |
+      SELECT CAST(created_at AS DATE) AS day, COUNT(*) AS open_tickets
+      FROM dbo.tickets
+      WHERE status = :status
+      GROUP BY CAST(created_at AS DATE)
+      ORDER BY day
+    params:
+      status: "Open"
+    interval: 15m
+```
+
+**Option 2 — SQL Server via existing ODBC DSN (configured in Windows ODBC Data Sources):**
+```yaml
+sources:
+  warehouse_dsn:
+    type: sql
+    dsn: "CorpAnalyticsDSN"
+    # Omit username/password if the DSN uses Windows Integrated Auth:
+    username: "${SQL_USER}"
+    password: "${SQL_PASS}"
+    query: "SELECT TOP 20 region, revenue FROM dbo.daily_sales ORDER BY revenue DESC"
+    interval: 30m
+```
+
+**Option 3 — SQL Server via structured fields (easiest to read & maintain):**
+```yaml
+sources:
+  sql_server_kpi:
+    type: sql
+    server: "${SQL_SERVER_HOST}"
+    port: 1433
+    database: "OpsDB"
+    driver: "ODBC Driver 18 for SQL Server"
+    trusted_connection: true
+    trust_server_certificate: true
+    shape: metric
+    query: "SELECT COUNT(*) AS value FROM dbo.tickets WHERE status = 'Open'"
+    interval: 10m
+    record_history: true
+```
+
+**Option 4 — SQLite / PostgreSQL / MySQL via SQLAlchemy URL:**
+```yaml
+sources:
+  local_sqlite:
+    type: sql
+    connection: "sqlite:///sample_data/demo.db"
+    query: "SELECT date, count FROM metrics ORDER BY date"
+    interval: 5m
+
+  prod_postgres:
+    type: sql
+    connection: "postgresql+psycopg://${PG_USER}:${PG_PASS}@db.example.com:5432/analytics"
+    query: "SELECT day, active_users FROM daily_stats ORDER BY day"
+    interval: 15m
+```
+
+---
+
+## 6. Web APIs, Feeds & Custom Code
+
+### `http_json` / `http`
+
+Fetches JSON from any REST API endpoint and optionally drills into a nested field with `json_path`.
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `url` | Yes | — | Full `http://` or `https://` endpoint URL. |
+| `headers` | No | `User-Agent: DazzleDashboard/0.1` | Mapping of HTTP request headers (use `${ENV_VAR}` for API keys). |
+| `params` | No | `null` | Query-string parameters dictionary. |
+| `json_path` | No | `null` | Dot-separated path to extract a nested list or object (e.g., `"data.items"` or `"results.0"`). |
+| `timeout` | No | `15` | HTTP request timeout in seconds. |
+
+```yaml
+sources:
+  github_repo_stats:
+    type: http_json
+    url: "https://api.github.com/repos/org/project"
+    headers:
+      Authorization: "Bearer ${GITHUB_TOKEN}"
+      Accept: "application/vnd.github+json"
+    interval: 30m
+```
+
+---
+
+### `rss`
+
+Parses any RSS 2.0 or Atom news feed into a tabular list (`title`, `published`, `link`, `summary`) suitable for a `table` panel.
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `url` | Yes | — | RSS or Atom feed URL. |
+| `limit` | No | `25` | Maximum feed entries to keep. |
+| `headers` | No | `User-Agent: DazzleDashboard/0.1` | Optional HTTP headers. |
+| `timeout` | No | `15` | Request timeout in seconds. |
+
+```yaml
+sources:
+  tech_news:
+    type: rss
+    url: "https://hnrss.org/frontpage"
+    limit: 15
+    interval: 30m
+```
+
+---
+
+### `shell` / `script`
+
+Runs any local shell command and converts its stdout into a dashboard payload.
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `command` | Yes | — | Shell command to execute. |
+| `cwd` | No | `dashboard.yaml` dir | Working directory for the command. |
+| `format` | No | `"auto"` | `"auto"` (parses JSON if valid, else plain text), `"json"`, `"html"`, or `"text"`. |
+| `timeout` | No | `30` | Command timeout in seconds. |
+
+```yaml
+sources:
+  git_status:
+    type: shell
+    command: "git status -sb"
+    cwd: "."
+    format: text
+    interval: 2m
+```
+
+---
+
+### `python`
+
+Calls any Python function in your repo (hot-reloaded when `watch: true`). Your function receives the source's extra YAML parameters as a `dict` and can return a `list[dict]` (tabular), `dict` (metric), `str` (text/markdown), or a `SourcePayload`.
+
+| Key | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `module` (or `callable`) | Yes | — | Spec in `path/to/file.py:function_name` format (Windows drive letters like `C:\path\plugin.py:fetch` are supported). |
+| *(any extra keys)* | No | — | Passed straight into your Python function's `params` dictionary. |
+
+```yaml
+sources:
+  watchlist:
+    type: python
+    module: plugins/example_chart.py:fetch_watchlist
+    interval: 5m
+    watch: true
+```
+
+---
+
+## 7. Visual Panel Reference
+
+Each tab under `tabs:` has a `grid: { rows: 2, cols: 2 }` and a list of `panels:`. Every panel has `title`, optional `source`, optional `col_span` / `row_span`, optional `transform`, and `visual:`:
+
+| Visual `type` | Needs `source`? | Key Options |
+| :--- | :--- | :--- |
+| `checklist` | Yes | Interactive To-Do list (`todo_markdown` or `google_tasks`). |
+| `markdown_card` | Yes | `collapsible: true\|false` — renders frontmatter status pills & collapsible `##` sections. |
+| `chart` | Yes | `chart_type: line\|bar\|area\|scatter\|sparkline`, `x`, `y` (string or list), `x_title`, `y_title`, `use_history`, `thresholds: { warn, alert, direction }`, or custom `python_chart: plugins/file.py:fn`. |
+| `kpi` | Yes | `value_field`, `label`, `prefix`, `suffix`, `decimals`, `thresholds`. |
+| `table` | Yes | `columns` (optional list), `max_rows` (default `200`). Searchable & sortable; HTTP(S) URLs auto-link. |
+| `html` | Optional | Inline `html: "..."`, external `iframe_url: "https://..."`, or HTML returned by a source. |
+| `agent` | No | Full interactive AI coding workspace (`agy` / `codex`): `default_provider: auto\|agy\|codex`, `default_cwd`, `default_mode: plan\|accept-edits\|auto`, `default_model`, `show_external_sessions`. |
+| `agent_monitor` | No | **Read-only compact AI progress monitor** designed for a 1×1 Overview frame. Shows live status dots, running/waiting counts, streaming tool/assistant previews, and an `"Open AI Tab →"` button. Options: `show_external_sessions` (default `true`), `max_sessions` (default `8`), `agent_tab` (optional target tab name). *(You can also enable this mode on `type: agent` by setting `read_only: true`.)* |
+
+### Example: Adding the Read-Only AI Progress Monitor to Tab 1
+
+```yaml
+tabs:
+  - name: Overview
+    grid: { rows: 2, cols: 2 }
+    panels:
+      - title: AI Agent Progress
+        visual:
+          type: agent_monitor
+          show_external_sessions: true
+          max_sessions: 6
+```

@@ -56,28 +56,32 @@ By default, Dazzle binds privately to `127.0.0.1` with no login required (ideal 
 
 ## Built-in Data Sources & Visuals
 
+> **Full Setup Guide:** See **[docs/SOURCES.md](docs/SOURCES.md)** for step-by-step setup instructions, prerequisites, all supported YAML parameters, SQL Server / ODBC examples, and visual panel options.
+
 | Source `type` | Purpose |
 | :--- | :--- |
-| `todo_markdown` | Bidirectional Markdown checklist (e.g., OneDrive-synced `TODO.md`, preserves CRLF & prose) |
-| `google_tasks` | Bidirectional Google Tasks checklist (add, toggle, edit, delete) |
+| `todo_markdown` | Bidirectional Markdown checklist (auto-stamps `done:YYYY-MM-DD` and hides completed tasks after the day completed) |
+| `google_tasks` | Bidirectional Google Tasks checklist (add, toggle, edit, delete, with same-day completion aging) |
 | `google_sheet` | Read a Google Sheet range into tabular data for charts, KPIs, or tables |
 | `google_doc` | Read a Google Doc into collapsible Markdown project cards |
 | `google_drive` | List/search recent or folder-scoped Google Drive files with clickable links |
 | `markdown_file` | Single `.md` file or folder of project `.md` files with YAML frontmatter |
 | `file` | Local or shared-drive CSV, JSON, Excel (`.xlsx`), Markdown, or text |
-| `sql` | SQLite, PostgreSQL, or MySQL queries via SQLAlchemy URLs |
+| `sql` | SQLite, **SQL Server / ODBC** (connection string, DSN, or structured fields), PostgreSQL, or MySQL queries |
 | `http_json` / `http` | REST/JSON APIs with optional `json_path` extraction |
 | `rss` | RSS 2.0 and Atom news feeds |
 | `shell` | Any shell command (auto-parses JSON or renders text/HTML) |
 | `python` | Drop-in Python function (`module: plugins/my_source.py:fetch`) |
 
-Visual panel types: `chart`, `kpi`, `table`, `checklist`, `markdown_card`, `html`, and `agent` (Antigravity `agy` & OpenAI `codex` CLI workspace).
+Visual panel types: `chart`, `kpi`, `table`, `checklist`, `markdown_card`, `html`, `agent` (full interactive Antigravity `agy` & OpenAI `codex` workspace), and `agent_monitor` (compact read-only live progress monitor for Overview frames).
 
 ## Project Layout
 
 ```text
 dazzle/
 ├── dashboard.yaml           # Declarative dashboard layout & sources
+├── docs/
+│   └── SOURCES.md           # Full user setup guide for every data source & visual panel
 ├── start_dazzle.bat         # Windows one-click setup & launch script
 ├── scripts/
 │   └── setup_windows.ps1    # Windows PowerShell setup & shortcut script

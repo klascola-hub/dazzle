@@ -102,7 +102,26 @@ class AgentSession:
     _process: asyncio.subprocess.Process | None = field(default=None, repr=False)
     _task: asyncio.Task[Any] | None = field(default=None, repr=False)
 
+    def _latest_event_preview(self) -> tuple[str | None, str]:
+        """Extract a short summary of the most recent meaningful event for monitor panels."""
+        for ev in reversed(self.events):
+            kind = str(ev.get("kind") or "")
+            if kind == "tool_call":
+                name = ev.get("name") or "tool"
+                return kind, f"Running tool: {name}"
+            if kind == "tool_result":
+                name = ev.get("name") or "tool"
+                snippet = str(ev.get("text") or "").strip().splitlines()
+                tail = snippet[0][:120] if snippet else ""
+                return kind, f"Tool {name}: {tail}" if tail else f"Finished tool: {name}"
+            text = str(ev.get("text") or "").strip()
+            if text:
+                return kind or "assistant", text[:180]
+        return None, ""
+
     def to_summary(self) -> dict[str, Any]:
+        """Serialize compact session metadata (including latest progress preview) for list views."""
+        last_kind, last_text = self._latest_event_preview()
         return {
             "id": self.id,
             "provider": self.provider,
@@ -117,10 +136,13 @@ class AgentSession:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "event_count": len(self.events),
+            "last_event_kind": last_kind,
+            "last_event_text": last_text,
             "source": "managed",
         }
 
     def to_detail(self) -> dict[str, Any]:
+        """Serialize full session metadata plus the complete ordered stream of events."""
         return {
             **self.to_summary(),
             "events": list(self.events),
@@ -334,6 +356,7 @@ class AgentManager:
         brain_dir: Path | None = None,
         codex_sessions_dir: Path | None = None,
     ) -> None:
+        """Initialize the agent manager with optional binary and transcript-dir overrides."""
         self.base_dir = base_dir
         self._broadcast = broadcast
         self._explicit_binaries: dict[str, str | None] = {
@@ -345,6 +368,7 @@ class AgentManager:
         self._sessions: dict[str, AgentSession] = {}
 
     def provider_binary(self, provider: str) -> str | None:
+        """Resolve the executable path for ``agy`` or ``codex``, or ``None`` if absent."""
         if provider == "agy":
             return find_agy_binary(self._explicit_binaries.get("agy"))
         if provider == "codex":
@@ -352,9 +376,11 @@ class AgentManager:
         return None
 
     def provider_available(self, provider: str) -> bool:
+        """Return ``True`` when the requested CLI provider binary is installed locally."""
         return self.provider_binary(provider) is not None
 
     def providers_info(self) -> dict[str, dict[str, Any]]:
+        """Return availability metadata and resolved paths for all supported CLI providers."""
         return {
             "agy": {
                 "label": "Antigravity (agy)",
@@ -370,10 +396,12 @@ class AgentManager:
 
     @property
     def binary_path(self) -> str | None:
+        """Return the first detected agent CLI executable path (``agy`` preferred)."""
         return self.provider_binary("agy") or self.provider_binary("codex")
 
     @property
     def is_available(self) -> bool:
+        """Return ``True`` if at least one supported CLI provider is installed."""
         return any(self.provider_available(p) for p in SUPPORTED_PROVIDERS)
 
     def resolve_provider(self, requested: str | None = None) -> str:
@@ -395,9 +423,11 @@ class AgentManager:
             await self.stop_session(session_id, broadcast=False)
 
     def get_session(self, session_id: str) -> AgentSession | None:
+        """Look up a managed :class:`AgentSession` by ID, or return ``None``."""
         return self._sessions.get(session_id)
 
     def delete_session(self, session_id: str) -> bool:
+        """Cancel/terminate a managed session if still active and remove it from memory."""
         session = self._sessions.get(session_id)
         if session is None:
             return False
@@ -486,6 +516,7 @@ class AgentManager:
         return session
 
     async def stop_session(self, session_id: str, *, broadcast: bool = True) -> bool:
+        """Gracefully terminate a running session subprocess (falling back to SIGKILL)."""
         session = self._sessions.get(session_id)
         if session is None:
             return False
@@ -519,12 +550,19 @@ class AgentManager:
         return True
 
     def _build_command(self, session: AgentSession, prompt: str) -> list[str]:
+        """Build the provider-specific CLI argv list for starting or resuming a turn.
+
+        Maps Dazzle's unified ``mode`` (``plan`` vs. ``accept-edits``/``auto``) to
+        each CLI's native flags and preserves ``conversation_id`` / ``thread_id``
+        for multi-turn continuity.
+        """
         binary = self.provider_binary(session.provider)
         assert binary is not None
 
         if session.provider == "codex":
             sandbox = "read-only" if session.mode == "plan" else "workspace-write"
             if session.conversation_id:
+                # `codex exec resume <thread_id> --json <prompt>` continues an existing thread.
                 cmd = [binary, "exec", "--skip-git-repo-check"]
                 if session.model:
                     cmd.extend(["-m", session.model])
@@ -537,7 +575,7 @@ class AgentManager:
             cmd.append(prompt)
             return cmd
 
-        # Default: Antigravity (`agy`)
+        # Default: Antigravity (`agy`) non-interactive NDJSON streaming mode.
         cmd = [binary, "--print", "--output-format", "stream-json"]
         if session.mode in {"plan", "accept-edits", "auto"}:
             cmd.extend(["--mode", session.mode])
@@ -549,8 +587,9 @@ class AgentManager:
         return cmd
 
     async def _run_turn(self, session: AgentSession, prompt: str) -> None:
+        """Spawn the provider CLI subprocess, stream NDJSON events, and update final status."""
         cmd = self._build_command(session, prompt)
-        # On Windows, npm-installed .cmd/.bat shims (like codex.cmd) need cmd.exe /c
+        # On Windows, npm-installed .cmd/.bat shims (like codex.cmd) need cmd.exe /c.
         if sys.platform == "win32" and cmd[0].lower().endswith((".cmd", ".bat")):
             cmd = ["cmd.exe", "/c", *cmd]
 
@@ -565,6 +604,7 @@ class AgentManager:
             session._process = proc
 
             async def _read_stdout() -> None:
+                """Parse NDJSON lines from stdout incrementally and broadcast live events."""
                 nonlocal saw_result_event
                 assert proc.stdout is not None
                 while True:
@@ -580,6 +620,8 @@ class AgentManager:
                     for ev in parsed_events:
                         if ev["kind"] == "result":
                             saw_result_event = True
+                            # Avoid duplicating the final summary when it identically repeats
+                            # the last streamed assistant message.
                             last_assistant = next(
                                 (e.get("text", "") for e in reversed(session.events) if e["kind"] == "assistant"),
                                 "",
@@ -595,6 +637,7 @@ class AgentManager:
             stderr_chunks: list[str] = []
 
             async def _read_stderr() -> None:
+                """Collect stderr output concurrently to prevent subprocess pipe deadlocks."""
                 assert proc.stderr is not None
                 while True:
                     raw = await proc.stderr.readline()
@@ -891,6 +934,7 @@ class AgentManager:
         return combined[:limit]
 
     async def get_status(self, *, include_external: bool = True) -> dict[str, Any]:
+        """Build the combined provider availability, managed sessions, and external sessions payload."""
         managed = sorted(
             (s.to_summary() for s in self._sessions.values()),
             key=lambda s: s["updated_at"],

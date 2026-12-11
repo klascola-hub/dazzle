@@ -23,6 +23,7 @@ DEFAULT_PALETTE = [
 
 
 def _apply_clean_theme(fig: go.Figure, visual: VisualConfig) -> go.Figure:
+    """Apply Dazzle's transparent dark-mode layout and sparkline margins to a Plotly figure."""
     is_sparkline = visual.chart_type == "sparkline"
     fig.update_layout(
         template="plotly_dark",
@@ -59,6 +60,7 @@ def _apply_clean_theme(fig: go.Figure, visual: VisualConfig) -> go.Figure:
 
 
 def _add_threshold_lines(fig: go.Figure, visual: VisualConfig) -> None:
+    """Draw horizontal dotted/dashed reference lines for configured warn and alert thresholds."""
     if not visual.thresholds:
         return
     if visual.thresholds.warn is not None:
@@ -84,6 +86,7 @@ def _add_threshold_lines(fig: go.Figure, visual: VisualConfig) -> None:
 
 
 def _normalize_rows(data: Any) -> list[dict[str, Any]]:
+    """Coerce tabular or single-dict payloads into a uniform list of row dictionaries."""
     if isinstance(data, list):
         return [row for row in data if isinstance(row, dict)]
     if isinstance(data, dict):

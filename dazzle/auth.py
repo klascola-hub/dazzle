@@ -18,10 +18,12 @@ class AuthManager:
     """Manages optional password login when `server.network_access: true`."""
 
     def __init__(self, secret_dir: Path) -> None:
+        """Initialize the auth manager and load/create a persistent local signing salt."""
         self._secret_file = secret_dir / "session_secret"
         self._salt = self._load_or_create_salt()
 
     def _load_or_create_salt(self) -> str:
+        """Load the per-instance HMAC salt from disk or generate a new 256-bit hex salt."""
         try:
             if self._secret_file.is_file():
                 existing = self._secret_file.read_text(encoding="utf-8").strip()
@@ -52,18 +54,25 @@ class AuthManager:
         return cleaned
 
     def _signing_key(self, password: str) -> bytes:
+        """Derive an HMAC signing key binding both the instance salt and current password.
+
+        Changing ``DAZZLE_PASSWORD`` automatically invalidates all previously issued cookies.
+        """
         return hashlib.sha256(f"dazzle-session:{self._salt}:{password}".encode("utf-8")).digest()
 
     def verify_password(self, candidate: str, expected_password: str) -> bool:
+        """Perform a constant-time comparison between a submitted password and expected secret."""
         return hmac.compare_digest(candidate.encode("utf-8"), expected_password.encode("utf-8"))
 
     def create_session_token(self, password: str, *, ttl: int = SESSION_TTL_SECONDS) -> str:
+        """Issue an HMAC-SHA256 signed ``<expires_at>.<hex_sig>`` session cookie token."""
         expires_at = int(time.time()) + ttl
         payload = f"{expires_at}"
         sig = hmac.new(self._signing_key(password), payload.encode("ascii"), hashlib.sha256).hexdigest()
         return f"{payload}.{sig}"
 
     def verify_session_token(self, token: str | None, expected_password: str) -> bool:
+        """Validate a session cookie's expiry timestamp and HMAC signature in constant time."""
         if not token or "." not in token:
             return False
         payload, sig = token.split(".", 1)
@@ -82,6 +91,7 @@ class AuthManager:
 
 
 def render_login_html(title: str = "Dazzle", error: str | None = None) -> str:
+    """Render the standalone dark-mode HTML password login page for LAN hosting mode."""
     safe_title = html.escape(title)
     err_block = (
         f'<div class="login-error">{html.escape(error)}</div>' if error else ""

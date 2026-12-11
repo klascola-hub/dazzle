@@ -44,6 +44,18 @@ SOURCE_MUTATORS: dict[str, Callable[[SourceConfig, str, dict[str, Any], Path], S
 
 
 def fetch_source(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
+    """Dispatch a source config to its registered connector and return its payload.
+
+    Args:
+        source_cfg: Validated YAML source definition.
+        base_dir: Directory containing ``dashboard.yaml`` for resolving relative paths.
+
+    Returns:
+        Standardized :class:`SourcePayload` returned by the connector.
+
+    Raises:
+        ValueError: If ``source_cfg.type`` is not registered in ``SOURCE_FETCHERS``.
+    """
     fetcher = SOURCE_FETCHERS.get(source_cfg.type)
     if fetcher is None:
         raise ValueError(
@@ -58,6 +70,20 @@ def mutate_source(
     payload: dict[str, Any],
     base_dir: Path,
 ) -> SourcePayload:
+    """Apply an interactive write-back mutation to a writable data source.
+
+    Args:
+        source_cfg: Validated YAML source definition.
+        action: Action name (e.g., ``add``, ``toggle``, ``edit``, ``delete``).
+        payload: Action arguments sent by the UI or REST API.
+        base_dir: Directory containing ``dashboard.yaml``.
+
+    Returns:
+        Refreshed :class:`SourcePayload` reflecting the persisted mutation.
+
+    Raises:
+        ValueError: If the source type does not support interactive edits.
+    """
     mutator = SOURCE_MUTATORS.get(source_cfg.type)
     if mutator is None:
         raise ValueError(f"Source type '{source_cfg.type}' does not support interactive edits.")

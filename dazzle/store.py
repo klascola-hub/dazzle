@@ -15,15 +15,19 @@ class DashboardStore:
     """Thread-safe SQLite store for cached source payloads and time-series history."""
 
     def __init__(self, db_path: str | Path) -> None:
+        """Open (or create) the SQLite database and initialize the cache/history tables."""
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        # check_same_thread=False is safe here because all DB access is serialized by self._lock.
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
     def _init_schema(self) -> None:
+        """Enable WAL mode and create the ``source_cache`` and ``source_history`` tables."""
         with self._lock, self._conn:
+            # WAL mode improves concurrent read/write responsiveness during background refreshes.
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute(
                 """
@@ -58,6 +62,7 @@ class DashboardStore:
             )
 
     def close(self) -> None:
+        """Close the underlying SQLite connection safely under the store lock."""
         with self._lock:
             self._conn.close()
 
@@ -174,6 +179,7 @@ class DashboardStore:
             )
 
     def get_state(self, source_id: str) -> SourceState | None:
+        """Return the latest cached :class:`SourceState` for *source_id*, or ``None``."""
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM source_cache WHERE source_id = ?",
@@ -182,6 +188,7 @@ class DashboardStore:
             return self._row_to_state(row) if row is not None else None
 
     def get_all_states(self) -> dict[str, SourceState]:
+        """Return a mapping of every cached ``source_id`` to its latest :class:`SourceState`."""
         with self._lock:
             rows = self._conn.execute("SELECT * FROM source_cache").fetchall()
             return {row["source_id"]: self._row_to_state(row) for row in rows}
@@ -220,6 +227,7 @@ class DashboardStore:
         return points
 
     def _history_count_unlocked(self, source_id: str) -> int:
+        """Count stored history rows for *source_id*; caller must already hold ``self._lock``."""
         row = self._conn.execute(
             "SELECT COUNT(*) AS cnt FROM source_history WHERE source_id = ?",
             (source_id,),
@@ -227,6 +235,7 @@ class DashboardStore:
         return int(row["cnt"]) if row else 0
 
     def _row_to_state(self, row: sqlite3.Row) -> SourceState:
+        """Hydrate a ``source_cache`` SQLite row into a typed :class:`SourceState` model."""
         payload: SourcePayload | None = None
         if row["last_updated"] is not None:
             shape: DataShape = row["shape"]

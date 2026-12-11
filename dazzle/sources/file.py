@@ -16,10 +16,20 @@ from openpyxl import load_workbook
 from dazzle.config import SourceConfig, resolve_path
 from dazzle.models import SourcePayload
 
+# Matches leading YAML frontmatter delimited by "---" lines at the top of a Markdown file.
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
 
 
 def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Extract optional leading YAML frontmatter metadata from a Markdown document.
+
+    Args:
+        text: Full UTF-8 Markdown document text.
+
+    Returns:
+        Tuple of ``(metadata_dict, markdown_body)``. Returns an empty dict if no
+        valid YAML frontmatter block is present.
+    """
     match = _FRONTMATTER_RE.match(text)
     if not match:
         return {}, text
@@ -39,6 +49,7 @@ def _render_markdown_sections(body: str) -> list[dict[str, Any]]:
     buffer: list[str] = []
 
     def _flush() -> None:
+        """Render the accumulated lines for the current section to HTML and append it."""
         raw = "\n".join(buffer).strip()
         if not raw and current_title is None:
             return
@@ -60,6 +71,15 @@ def _render_markdown_sections(body: str) -> list[dict[str, Any]]:
 
 
 def _read_markdown_doc(file_path: Path) -> dict[str, Any]:
+    """Read a single Markdown file, parse its frontmatter, and render HTML sections.
+
+    Args:
+        file_path: Path to the ``.md`` or text file on disk.
+
+    Returns:
+        Structured document dict ready for the ``markdown_card`` visual renderer.
+    """
+    # Use utf-8-sig to strip any UTF-8 BOM written by Windows editors like Notepad.
     raw_text = file_path.read_text(encoding="utf-8-sig")
     frontmatter, body = _split_frontmatter(raw_text)
     mtime = datetime.fromtimestamp(file_path.stat().st_mtime, tz=timezone.utc).isoformat()
@@ -103,6 +123,10 @@ def fetch_markdown_file(source_cfg: SourceConfig, base_dir: Path) -> SourcePaylo
 
 
 def _coerce_value(val: str) -> Any:
+    """Convert numeric string cells from CSV/Sheets into ``int`` or ``float`` when possible.
+
+    Empty strings map to ``None`` so Plotly treats missing cells as gaps rather than zeros.
+    """
     text = val.strip()
     if text == "":
         return None

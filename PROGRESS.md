@@ -62,6 +62,13 @@ Status: **Complete & verified** (`14/14` tests passing via `.venv/bin/pytest -v`
   - When `server.network_access: true`, binds `0.0.0.0` and requires `DAZZLE_PASSWORD` in `.env` (or `server.password`), refusing unauthenticated startup
   - Protects UI (`/login`), REST API (`401`), and WebSocket (`/ws` code `4401`) with HMAC-signed `HttpOnly` session cookies and a topbar `Lock` sign-out button
 
+- [x] **Post-Phase-2 Polish & User Feedback Updates:**
+  - Added full user-facing Source & Panel Setup Guide (`docs/SOURCES.md`) covering all 12 data sources, SQL Server/ODBC, and all 8 visual panel types
+  - Added To-Do completion date stamping (`done:YYYY-MM-DD`, matching `due:YYYY-MM-DD`) and configurable same-day completion aging (`completed_retention_days: 0`) across `todo_markdown` and `google_tasks`
+  - Added SQL Server & ODBC connection support in `dazzle/sources/sql.py` (raw ODBC connection strings, named DSNs, structured SQL Server fields, and `mssql` optional `pyodbc` extra)
+  - Added compact read-only AI progress monitor (`visual: { type: agent_monitor }`) and placed it in Frame 4 of Tab 1 (`Overview`) in `dashboard.yaml`
+  - Added 100% docstring coverage across `dazzle/` & `plugins/`, JSDoc comments in `dazzle/static/app.js`, and persisted coding/doc guidelines in `AGENTS.md` (workspace + global)
+
 ### Quick Commands
 ```bash
 # Linux / macOS

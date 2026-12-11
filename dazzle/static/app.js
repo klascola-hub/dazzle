@@ -6,6 +6,7 @@
     todoFilter: {}, // panelId -> 'all' | 'open' | 'done'
     agentState: {}, // panelId -> { selectedId, view, statusData, sessionDetail, externalItem }
     agentHooks: {}, // panelId -> { onEvent, onSessionsUpdated }
+    panelTimers: [], // Interval IDs cleared whenever the active tab re-renders
     resizeObservers: [],
     ws: null,
     fetchTimer: null,
@@ -21,12 +22,14 @@
     logoutBtn: document.getElementById("logout-btn"),
   };
 
+  /** Escape untrusted text before inserting into HTML template strings. */
   function escapeHtml(text) {
     const div = document.createElement("div");
     div.textContent = text == null ? "" : String(text);
     return div.innerHTML;
   }
 
+  /** Format an ISO-8601 timestamp into a concise relative string (e.g. "3m ago"). */
   function formatRelativeTime(isoString) {
     if (!isoString) return "never";
     const diffSec = Math.max(0, Math.round((Date.now() - Date.parse(isoString)) / 1000));
@@ -37,6 +40,7 @@
     return `${Math.floor(diffSec / 86400)}d ago`;
   }
 
+  /** Map Markdown frontmatter status words (e.g. "On Track", "At Risk") to badge CSS classes. */
   function statusClassForFrontmatter(statusValue) {
     const s = String(statusValue || "").toLowerCase();
     if (["on track", "on-track", "green", "ok", "healthy", "done", "complete"].includes(s)) {
@@ -51,6 +55,7 @@
     return "";
   }
 
+  /** Fetch the full rendered dashboard snapshot from the backend and re-render. */
   async function loadDashboard() {
     try {
       const resp = await fetch("/api/dashboard");
@@ -66,11 +71,13 @@
     }
   }
 
+  /** Debounce rapid WebSocket refresh signals into a single /api/dashboard fetch. */
   function scheduleLoad() {
     clearTimeout(state.fetchTimer);
     state.fetchTimer = setTimeout(loadDashboard, 120);
   }
 
+  /** Open the live WebSocket channel and auto-reconnect on disconnect. */
   function connectWebSocket() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${proto}://${location.host}/ws`);
@@ -105,11 +112,15 @@
     };
   }
 
+  /** Disconnect all Plotly ResizeObservers and per-tab polling timers before re-rendering. */
   function clearResizeObservers() {
     state.resizeObservers.forEach((obs) => obs.disconnect());
     state.resizeObservers = [];
+    state.panelTimers.forEach((id) => clearInterval(id));
+    state.panelTimers = [];
   }
 
+  /** Render topbar metadata, tabs, and the currently selected grid tab. */
   function render() {
     const snap = state.snapshot;
     if (!snap) return;
@@ -136,6 +147,7 @@
     renderActiveTab(tabs[state.activeTab]);
   }
 
+  /** Render the tab bar with alert/warning indicator dots per tab. */
   function renderTabs(tabs) {
     els.tabBar.innerHTML = "";
     tabs.forEach((tab, idx) => {
@@ -159,6 +171,7 @@
     });
   }
 
+  /** Render all panels for the active tab into the viewport-locked CSS grid. */
   function renderActiveTab(tab) {
     clearResizeObservers();
     state.agentHooks = {};
@@ -187,7 +200,7 @@
       const extraBodyClass =
         panel.visual_type === "chart"
           ? " chart-body"
-          : panel.visual_type === "agent"
+          : panel.visual_type === "agent" || panel.visual_type === "agent_monitor"
           ? " agent-body"
           : "";
       body.className = `panel-body${extraBodyClass}`;
@@ -198,6 +211,7 @@
     });
   }
 
+  /** Build a panel header containing its title, status/alert badges, timestamp, and refresh button. */
   function buildPanelHeader(panel) {
     const header = document.createElement("div");
     header.className = "panel-header";
@@ -262,6 +276,7 @@
     return header;
   }
 
+  /** Dispatch panel body rendering based on the configured visual type. */
   function renderPanelBody(panel, body) {
     if (panel.status === "error" && !panel.data && !panel.figure && !panel.kpi) {
       body.innerHTML = `<div class="error-box">${escapeHtml(panel.error || "Unknown error")}</div>`;
@@ -287,14 +302,22 @@
       case "html":
         renderHtmlPanel(panel, body);
         break;
+      case "agent_monitor":
+        renderAgentMonitor(panel, body);
+        break;
       case "agent":
-        renderAgentPanel(panel, body);
+        if (panel.data?.read_only) {
+          renderAgentMonitor(panel, body);
+        } else {
+          renderAgentPanel(panel, body);
+        }
         break;
       default:
         body.innerHTML = `<div class="empty-state">Unsupported visual type: ${escapeHtml(panel.visual_type)}</div>`;
     }
   }
 
+  /** Render an interactive Plotly figure and bind a ResizeObserver for responsive fitting. */
   function renderChart(panel, body) {
     if (!panel.figure) {
       body.innerHTML = `<div class="empty-state">Waiting for chart data…</div>`;
@@ -327,6 +350,7 @@
     state.resizeObservers.push(ro);
   }
 
+  /** Render a single KPI metric card with optional delta badge and inline SVG sparkline. */
   function renderKpi(panel, body) {
     const kpi = panel.kpi;
     if (!kpi) {
@@ -388,6 +412,7 @@
     `;
   }
 
+  /** Render a searchable, sortable tabular panel with auto-linked HTTP(S) URLs. */
   function renderTable(panel, body) {
     const tbl = panel.data;
     if (!tbl || !tbl.rows) {
@@ -486,6 +511,7 @@
     drawTable();
   }
 
+  /** Send a bidirectional mutation (add/toggle/edit/delete) to a writable data source. */
   async function sendSourceAction(sourceId, action, payload) {
     const resp = await fetch(`/api/sources/${encodeURIComponent(sourceId)}/actions`, {
       method: "POST",
@@ -498,6 +524,7 @@
     }
   }
 
+  /** Render a bidirectional checklist panel with completion-date badges and hidden-archive counts. */
   function renderChecklist(panel, body) {
     const payload = panel.data;
     if (!payload) {
@@ -507,6 +534,7 @@
 
     const items = payload.items || [];
     const editable = Boolean(payload.meta?.editable);
+    const hiddenCompleted = Number(payload.meta?.hidden_completed || 0);
     const activeFilter = state.todoFilter[panel.id] || "all";
 
     if (editable) {
@@ -514,7 +542,7 @@
       controls.className = "todo-controls";
       const input = document.createElement("input");
       input.className = "todo-input";
-      input.placeholder = "Add task… (supports #tag and @YYYY-MM-DD)";
+      input.placeholder = "Add task… (supports #tag and due:YYYY-MM-DD)";
       const addBtn = document.createElement("button");
       addBtn.className = "todo-add-btn";
       addBtn.type = "submit";
@@ -549,6 +577,14 @@
       });
       filters.appendChild(pill);
     });
+    if (hiddenCompleted > 0) {
+      const note = document.createElement("span");
+      note.className = "todo-hidden-note";
+      note.textContent = `${hiddenCompleted} older done hidden`;
+      note.title =
+        "Older completed tasks remain saved in the source file/list and are hidden by completed_retention_days.";
+      filters.appendChild(note);
+    }
     body.appendChild(filters);
 
     const visible = items.filter((item) => {
@@ -605,8 +641,14 @@
       if (item.due) {
         const due = document.createElement("span");
         due.className = "todo-due";
-        due.textContent = item.due;
+        due.textContent = `due:${item.due}`;
         textSpan.appendChild(due);
+      }
+      if (item.done && item.completed_at) {
+        const doneBadge = document.createElement("span");
+        doneBadge.className = "todo-done-date";
+        doneBadge.textContent = `done:${item.completed_at}`;
+        textSpan.appendChild(doneBadge);
       }
       row.appendChild(textSpan);
 
@@ -628,6 +670,7 @@
     });
   }
 
+  /** Render Markdown documents with YAML frontmatter pills and collapsible ## sections. */
   function renderMarkdownCard(panel, body) {
     const payload = panel.data;
     const docs = payload?.documents || [];
@@ -702,6 +745,7 @@
     });
   }
 
+  /** Render raw HTML content or a sandboxed iframe panel. */
   function renderHtmlPanel(panel, body) {
     const data = panel.data || {};
     if (data.iframe_url) {
@@ -715,6 +759,7 @@
     body.innerHTML = data.html || `<div class="empty-state">Empty HTML panel.</div>`;
   }
 
+  /** Convert a single streamed AI agent event into a DOM node for the transcript log. */
   function buildAgentEventEl(ev) {
     const item = document.createElement("div");
     item.className = `agent-ev agent-ev-${ev.kind || "assistant"}`;
@@ -775,6 +820,246 @@
     return item;
   }
 
+  /** Format a live streamed agent event into a single-line progress summary. */
+  function summarizeAgentEvent(ev) {
+    if (!ev) return "";
+    if (ev.kind === "tool_call") return `Running tool: ${ev.name || "tool"}`;
+    if (ev.kind === "tool_result") {
+      const firstLine = String(ev.text || "").trim().split("\n")[0] || "";
+      return firstLine ? `Tool ${ev.name || "tool"}: ${firstLine}` : `Finished tool: ${ev.name || "tool"}`;
+    }
+    return String(ev.text || "").trim().replace(/\s+/g, " ");
+  }
+
+  /** Locate the tab index hosting the full interactive AI Agent panel (for quick navigation). */
+  function findInteractiveAgentTabIndex(preferredName) {
+    const tabs = state.snapshot?.tabs || [];
+    if (preferredName) {
+      const byName = tabs.findIndex((t) => t.name.toLowerCase() === preferredName.toLowerCase());
+      if (byName >= 0) return byName;
+    }
+    return tabs.findIndex((t) =>
+      (t.panels || []).some((p) => p.visual_type === "agent" && !p.data?.read_only)
+    );
+  }
+
+  /** Render a compact, read-only AI Agent progress monitor suited for 1x1 Overview frames. */
+  function renderAgentMonitor(panel, body) {
+    const cfg = panel.data || {};
+    const mState = {
+      statusData: null,
+      liveSnippets: {}, // sessionId -> latest streamed event preview
+    };
+
+    const root = document.createElement("div");
+    root.className = "agent-monitor";
+
+    const bar = document.createElement("div");
+    bar.className = "agent-monitor-bar";
+
+    const statsWrap = document.createElement("div");
+    statsWrap.className = "agent-monitor-stats";
+    const statusPill = document.createElement("span");
+    statusPill.className = "badge";
+    const countText = document.createElement("span");
+    countText.className = "agent-monitor-stat";
+    statsWrap.append(statusPill, countText);
+
+    const actions = document.createElement("div");
+    actions.className = "agent-toolbar-actions";
+
+    const targetTabIdx = findInteractiveAgentTabIndex(cfg.agent_tab);
+    if (targetTabIdx >= 0 && targetTabIdx !== state.activeTab) {
+      const openTabBtn = document.createElement("button");
+      openTabBtn.className = "agent-btn agent-btn-primary";
+      openTabBtn.textContent = "Open AI Tab →";
+      openTabBtn.title = "Switch to the full interactive AI Agent tab";
+      openTabBtn.addEventListener("click", () => {
+        state.activeTab = targetTabIdx;
+        render();
+      });
+      actions.appendChild(openTabBtn);
+    }
+
+    const syncBtn = document.createElement("button");
+    syncBtn.className = "agent-btn";
+    syncBtn.title = "Refresh agent status";
+    syncBtn.textContent = "↻";
+    syncBtn.addEventListener("click", () => fetchStatus());
+    actions.appendChild(syncBtn);
+
+    bar.append(statsWrap, actions);
+
+    const listEl = document.createElement("div");
+    listEl.className = "agent-monitor-list";
+
+    root.append(bar, listEl);
+    body.appendChild(root);
+
+    /** Merge managed and external sessions into a prioritized, capped monitor list. */
+    function draw() {
+      const providers = mState.statusData?.providers || cfg.providers || {};
+      const ready = Object.entries(providers)
+        .filter(([, info]) => info.available)
+        .map(([key]) => key);
+
+      const managed = mState.statusData?.managed_sessions || [];
+      const external =
+        cfg.show_external_sessions === false ? [] : mState.statusData?.external_sessions || [];
+
+      const runningCount =
+        managed.filter((s) => s.status === "running").length +
+        external.filter((s) => s.status === "running").length;
+      const attentionCount = mState.statusData?.attention_count || 0;
+
+      if (attentionCount > 0) {
+        statusPill.className = "badge badge-warn";
+        statusPill.textContent = `${attentionCount} Needs Input`;
+      } else if (runningCount > 0) {
+        statusPill.className = "badge badge-ok";
+        statusPill.textContent = `${runningCount} Running`;
+      } else if (ready.length > 0) {
+        statusPill.className = "badge badge-ok";
+        statusPill.textContent = `${ready.join(" · ")} Ready`;
+      } else {
+        statusPill.className = "badge badge-stale";
+        statusPill.textContent = "Read-Only · No CLI";
+      }
+
+      const combined = [
+        ...managed.map((s) => ({
+          id: s.id,
+          provider: s.provider || "agy",
+          title: s.title,
+          status: s.status || "idle",
+          needs_attention: Boolean(s.needs_attention),
+          snippet: mState.liveSnippets[s.id] || s.last_event_text || s.cwd || "",
+          updated_at: s.updated_at,
+          origin: "Managed",
+        })),
+        ...external.map((e) => ({
+          id: e.id,
+          provider: e.provider || "agy",
+          title: e.title,
+          status: e.status || "idle",
+          needs_attention: Boolean(e.needs_attention),
+          snippet: e.preview || e.cwd || "",
+          updated_at: e.updated_at,
+          origin: "Terminal",
+        })),
+      ];
+
+      // Surface active and attention-needed sessions at the top of the compact frame.
+      const priority = (item) =>
+        item.status === "running" ? 0 : item.needs_attention || item.status === "waiting_input" ? 1 : 2;
+      combined.sort((a, b) => priority(a) - priority(b));
+
+      const maxSessions = Number(cfg.max_sessions || 8);
+      const shown = combined.slice(0, maxSessions);
+      countText.textContent =
+        combined.length === 0
+          ? "No active sessions"
+          : `${combined.length} session${combined.length === 1 ? "" : "s"}`;
+
+      listEl.innerHTML = "";
+      if (!shown.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent =
+          ready.length > 0
+            ? "No AI agent sessions running or detected yet. Launch one from the AI Agent tab or your terminal."
+            : "No local agent CLI or session transcripts detected on this machine.";
+        listEl.appendChild(empty);
+        return;
+      }
+
+      shown.forEach((item) => {
+        const card = document.createElement("div");
+        const isRunning = item.status === "running";
+        const isAttention = item.needs_attention || item.status === "waiting_input";
+        card.className = `agent-monitor-card${isRunning ? " is-running" : ""}${
+          isAttention ? " is-attention" : ""
+        }`;
+
+        const dotCls = isRunning
+          ? "running"
+          : isAttention
+          ? "attention"
+          : item.status === "error"
+          ? "error"
+          : "idle";
+        const statusLabel = isAttention ? "waiting for input" : item.status;
+
+        card.innerHTML = `
+          <span class="agent-dot ${dotCls}"></span>
+          <div class="agent-monitor-card-body">
+            <div class="agent-monitor-card-top">
+              <span class="agent-monitor-title" title="${escapeHtml(item.title)}">${escapeHtml(
+                item.title
+              )}</span>
+              <span class="agent-monitor-badges">
+                <span class="agent-provider-tag agent-provider-${escapeHtml(
+                  item.provider
+                )}">${escapeHtml(item.provider)}</span>
+                <span class="agent-monitor-status">${escapeHtml(statusLabel)}</span>
+              </span>
+            </div>
+            ${
+              item.snippet
+                ? `<div class="agent-monitor-snippet" title="${escapeHtml(item.snippet)}">${escapeHtml(
+                    item.snippet
+                  )}</div>`
+                : ""
+            }
+            <div class="agent-monitor-foot">
+              <span>${escapeHtml(item.origin)}</span>
+              ${
+                item.updated_at
+                  ? `<span class="timestamp" data-iso="${escapeHtml(
+                      item.updated_at
+                    )}">${escapeHtml(formatRelativeTime(item.updated_at))}</span>`
+                  : ""
+              }
+            </div>
+          </div>
+        `;
+        listEl.appendChild(card);
+      });
+    }
+
+    /** Fetch the latest managed + local terminal session status from the server. */
+    async function fetchStatus() {
+      const includeExt = cfg.show_external_sessions !== false;
+      const resp = await fetch(`/api/agent/status?include_external=${includeExt}`);
+      if (!resp.ok) return;
+      mState.statusData = await resp.json();
+      draw();
+    }
+
+    state.agentHooks[panel.id] = {
+      onEvent(sessionId, ev) {
+        const summary = summarizeAgentEvent(ev);
+        if (summary) {
+          mState.liveSnippets[sessionId] = summary;
+          draw();
+        }
+      },
+      async onSessionsUpdated() {
+        await fetchStatus();
+      },
+    };
+
+    // Periodically refresh external terminal sessions while this monitor panel is visible.
+    const pollId = setInterval(() => {
+      fetchStatus();
+    }, 15000);
+    state.panelTimers.push(pollId);
+
+    draw();
+    fetchStatus();
+  }
+
+  /** Render the full interactive AI Agent workspace panel (launch, stream, steer, stop). */
   function renderAgentPanel(panel, body) {
     const cfg = panel.data || {};
     const aState = (state.agentState[panel.id] ||= {

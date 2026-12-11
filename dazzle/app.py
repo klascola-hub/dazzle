@@ -34,11 +34,15 @@ PLOTLY_JS_PATH = Path(plotly.__file__).parent / "package_data" / "plotly.min.js"
 
 
 class ActionRequest(BaseModel):
+    """Request body for bidirectional source write-back actions (e.g., checklist edits)."""
+
     action: str
     payload: dict[str, Any] = {}
 
 
 class AgentSessionCreateRequest(BaseModel):
+    """Request body for launching or resuming a managed AI CLI session."""
+
     prompt: str
     provider: str | None = None
     cwd: str | None = None
@@ -49,10 +53,14 @@ class AgentSessionCreateRequest(BaseModel):
 
 
 class AgentMessageRequest(BaseModel):
+    """Request body for sending a follow-up instruction to an existing agent session."""
+
     prompt: str
 
 
 class LoginRequest(BaseModel):
+    """JSON login payload used by ``POST /api/auth/login`` in LAN hosting mode."""
+
     password: str
 
 
@@ -62,6 +70,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
     auth = AuthManager(engine.store.db_path.parent)
 
     def _active_password() -> str | None:
+        """Return the effective LAN hosting password, or ``None`` when localhost-only."""
         if not engine.config.server.network_access:
             return None
         return auth.resolve_password(engine.config.server.password)
@@ -74,6 +83,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        """Start background schedulers/watchers on startup and shut them down cleanly on exit."""
         await engine.start()
         try:
             yield
@@ -86,6 +96,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
+        """Enforce signed session-cookie auth on all routes when ``network_access: true``."""
         if not engine.config.server.network_access:
             return await call_next(request)
 
@@ -116,6 +127,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.get("/login", include_in_schema=False)
     async def login_page(request: Request):
+        """Serve the HTML password prompt (or redirect home if already authenticated)."""
         if not engine.config.server.network_access:
             return RedirectResponse(url="/", status_code=303)
         expected_pw = _active_password()
@@ -127,6 +139,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.post("/login", include_in_schema=False)
     async def login_form_submit(request: Request):
+        """Validate HTML login form submissions and set an HttpOnly session cookie."""
         if not engine.config.server.network_access:
             return RedirectResponse(url="/", status_code=303)
         expected_pw = _active_password()
@@ -161,6 +174,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.get("/api/auth/status")
     async def auth_status(request: Request) -> dict[str, Any]:
+        """Report whether LAN authentication is enabled and whether the caller is signed in."""
         if not engine.config.server.network_access:
             return {"auth_enabled": False, "authenticated": True}
         expected_pw = _active_password()
@@ -172,6 +186,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.post("/api/auth/login")
     async def api_login(req: LoginRequest) -> JSONResponse:
+        """Authenticate via JSON password payload and issue an HttpOnly session cookie."""
         if not engine.config.server.network_access:
             return JSONResponse({"status": "ok", "auth_enabled": False})
         expected_pw = _active_password()
@@ -191,16 +206,19 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.post("/api/auth/logout")
     async def api_logout() -> JSONResponse:
+        """Clear the session cookie to lock the dashboard."""
         resp = JSONResponse({"status": "logged_out"})
         resp.delete_cookie(SESSION_COOKIE_NAME)
         return resp
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
+        """Serve the single-page dashboard HTML shell."""
         return FileResponse(STATIC_DIR / "index.html")
 
     @app.get("/vendor/plotly.min.js", include_in_schema=False)
     async def vendor_plotly() -> FileResponse:
+        """Serve Plotly's locally bundled ``plotly.min.js`` so charts work fully offline."""
         if not PLOTLY_JS_PATH.exists():
             raise HTTPException(status_code=404, detail="Bundled plotly.min.js not found")
         return FileResponse(
@@ -211,10 +229,12 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.get("/api/dashboard")
     async def get_dashboard() -> dict[str, Any]:
+        """Return the complete rendered snapshot of all tabs and panels."""
         return engine.build_dashboard_snapshot()
 
     @app.get("/api/sources")
     async def list_sources() -> dict[str, Any]:
+        """Return the latest cached state and metadata for every configured source."""
         states = engine.store.get_all_states()
         return {
             sid: (states[sid].model_dump() if sid in states else {"source_id": sid, "status": "pending"})
@@ -223,6 +243,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.get("/api/sources/{source_id}")
     async def get_source(source_id: str) -> dict[str, Any]:
+        """Return the latest cached state for a single configured source."""
         if source_id not in engine.config.sources:
             raise HTTPException(status_code=404, detail=f"Unknown source '{source_id}'")
         state = engine.store.get_state(source_id)
@@ -232,6 +253,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.post("/api/sources/{source_id}/refresh")
     async def refresh_one(source_id: str) -> dict[str, Any]:
+        """Force an immediate refresh of a single data source."""
         if source_id not in engine.config.sources:
             raise HTTPException(status_code=404, detail=f"Unknown source '{source_id}'")
         state = await engine.refresh_source(source_id)
@@ -239,11 +261,13 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.post("/api/refresh")
     async def refresh_all() -> dict[str, str]:
+        """Force an immediate refresh of all configured data sources."""
         await engine.refresh_all()
         return {"status": "ok"}
 
     @app.post("/api/sources/{source_id}/actions")
     async def run_action(source_id: str, req: ActionRequest) -> dict[str, Any]:
+        """Apply an interactive write-back action (such as toggling a To-Do item)."""
         if source_id not in engine.config.sources:
             raise HTTPException(status_code=404, detail=f"Unknown source '{source_id}'")
         try:
@@ -252,14 +276,16 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # --- Antigravity (`agy`) AI Agent Panel API ------------------------------------
+    # --- AI Agent Panel API (`agy` & `codex`) --------------------------------------
 
     @app.get("/api/agent/status")
     async def agent_status(include_external: bool = True) -> dict[str, Any]:
+        """Return installed CLI providers, managed sessions, and local terminal sessions."""
         return await engine.agent_manager.get_status(include_external=include_external)
 
     @app.get("/api/agent/sessions/{session_id}")
     async def get_agent_session(session_id: str) -> dict[str, Any]:
+        """Return full metadata and event stream for one managed agent session."""
         session = engine.agent_manager.get_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail=f"Unknown agent session '{session_id}'")
@@ -267,6 +293,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.post("/api/agent/sessions")
     async def create_agent_session(req: AgentSessionCreateRequest) -> dict[str, Any]:
+        """Launch a new managed CLI agent session or resume an external conversation."""
         try:
             session = await engine.agent_manager.start_session(
                 prompt=req.prompt,
@@ -285,6 +312,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.post("/api/agent/sessions/{session_id}/message")
     async def send_agent_message(session_id: str, req: AgentMessageRequest) -> dict[str, Any]:
+        """Send a follow-up prompt or approval turn to an idle managed agent session."""
         try:
             session = await engine.agent_manager.send_message(session_id, req.prompt)
             return session.to_detail()
@@ -297,6 +325,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.post("/api/agent/sessions/{session_id}/stop")
     async def stop_agent_session(session_id: str) -> dict[str, Any]:
+        """Terminate a currently running managed agent session."""
         stopped = await engine.agent_manager.stop_session(session_id)
         if not stopped:
             raise HTTPException(status_code=404, detail=f"Unknown agent session '{session_id}'")
@@ -304,6 +333,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.delete("/api/agent/sessions/{session_id}")
     async def delete_agent_session(session_id: str) -> dict[str, Any]:
+        """Close and remove a managed agent session from the active session list."""
         deleted = engine.agent_manager.delete_session(session_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Unknown agent session '{session_id}'")
@@ -312,6 +342,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 
     @app.websocket("/ws")
     async def websocket_updates(ws: WebSocket) -> None:
+        """Stream live source refresh, config reload, and agent events to browser clients."""
         if engine.config.server.network_access:
             expected_pw = _active_password()
             token = ws.cookies.get(SESSION_COOKIE_NAME)
@@ -339,6 +370,7 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
 def _open_browser_when_ready(host: str, port: int, url: str) -> None:
     """Wait until the local HTTP port accepts connections, then open the browser."""
     def _worker() -> None:
+        """Poll the bound TCP port for up to 8 seconds before opening the browser URL."""
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             try:
@@ -353,6 +385,7 @@ def _open_browser_when_ready(host: str, port: int, url: str) -> None:
 
 
 def main() -> None:
+    """CLI entry point for launching Dazzle or running one-time Google OAuth setup."""
     parser = argparse.ArgumentParser(description="Run the Dazzle personal dashboard.")
     parser.add_argument(
         "-c",
