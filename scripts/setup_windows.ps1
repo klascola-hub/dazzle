@@ -3,7 +3,7 @@
     Sets up Dazzle in a local .venv on Windows (no admin rights required).
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1
-    powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1 -Extras "dev,google" -CreateShortcut
+    powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1 -Extras "dev,mssql" -CreateShortcut
 #>
 param(
     [string]$Extras = "",

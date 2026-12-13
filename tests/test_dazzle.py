@@ -18,7 +18,7 @@ from openpyxl import Workbook
 from starlette.websockets import WebSocketDisconnect
 
 from dazzle.agent import AgentManager, AgentSession, _extract_stream_events
-from dazzle.app import create_app
+from dazzle.app import _DazzleServer, create_app
 from dazzle.charts import build_plotly_figure
 from dazzle.config import SourceConfig, VisualConfig, load_config, parse_duration
 from dazzle.engine import DashboardEngine
@@ -127,6 +127,7 @@ def test_todo_markdown_bidirectional(tmp_path: Path) -> None:
     payload = fetch_source(cfg, tmp_path)
     assert payload.shape == "checklist"
     assert len(payload.data) == 2
+    assert payload.data[0]["text"] == "Ship feature"
     assert payload.data[0]["tags"] == ["eng"]
     assert payload.data[0]["due"] == "2026-12-05"
     assert payload.data[0]["done"] is False
@@ -144,10 +145,17 @@ def test_todo_markdown_bidirectional(tmp_path: Path) -> None:
     assert after_uncheck.data[0]["completed_at"] is None
     assert f"Ship feature #eng @2026-12-05\n" in todo_file.read_text(encoding="utf-8")
 
-    # Add a new task under Today
-    after_add = mutate_source(cfg, "add", {"text": "Check SQL latency #ops", "section": "Today"}, tmp_path)
+    # Add a new task under Today (with #tag and due:YYYY-MM-DD stripped from display text, kept in file)
+    after_add = mutate_source(
+        cfg, "add", {"text": "Check SQL latency #ops due:2026-12-19", "section": "Today"}, tmp_path
+    )
     assert len(after_add.data) == 3
-    assert any(item["text"] == "Check SQL latency #ops" for item in after_add.data)
+    added_item = next(item for item in after_add.data if item["text"] == "Check SQL latency")
+    assert added_item["tags"] == ["ops"]
+    assert added_item["due"] == "2026-12-19"
+    assert "#ops" not in added_item["text"]
+    assert "due:2026-12-19" not in added_item["text"]
+    assert "- [ ] Check SQL latency #ops due:2026-12-19" in todo_file.read_text(encoding="utf-8")
 
     # Prose preserved untouched
     content = todo_file.read_text(encoding="utf-8")
@@ -425,9 +433,21 @@ def test_yaml_and_python_plotly_charts(tmp_path: Path) -> None:
     assert custom_fig["data"][0]["type"] == "bar"
 
 
-def test_fastapi_app_end_to_end() -> None:
+def test_fastapi_app_end_to_end(tmp_path: Path) -> None:
+    """Verify the FastAPI app end-to-end using an isolated temporary SQLite cache."""
     repo_root = Path(__file__).resolve().parents[1]
-    app = create_app(repo_root / "dashboard.yaml")
+    # Copy dashboard.yaml into tmp_path with an isolated db_path so running pytest
+    # never overwrites a live Dazzle instance's .dazzle/cache.db.
+    raw_cfg = (repo_root / "dashboard.yaml").read_text(encoding="utf-8")
+    isolated_cfg = (
+        raw_cfg.replace("db_path: .dazzle/cache.db", f"db_path: {(tmp_path / 'cache.db').as_posix()}")
+        .replace("sample_data/", f"{(repo_root / 'sample_data').as_posix()}/")
+        .replace("plugins/", f"{(repo_root / 'plugins').as_posix()}/")
+    )
+    cfg_path = tmp_path / "dashboard.yaml"
+    cfg_path.write_text(isolated_cfg, encoding="utf-8")
+
+    app = create_app(cfg_path)
     with TestClient(app) as client:
         # Homepage & offline bundled plotly.js
         home = client.get("/")
@@ -603,8 +623,20 @@ def test_agent_manager_graceful_degradation_streaming_and_transcripts(
     async def _broadcast(ev: dict) -> None:
         events_seen.append(ev)
 
+    async def _no_live_sessions(_self: AgentManager, limit: int = 20) -> list[dict]:
+        """Isolate the unit test from any live local Antigravity ConversationService."""
+        return []
+
+    monkeypatch.setattr(AgentManager, "_fetch_conversation_service_sessions", _no_live_sessions)
+
     async def _run_agent_flow() -> None:
-        mgr = AgentManager(tmp_path, _broadcast, agy_binary=str(fake_agy), brain_dir=brain_dir)
+        mgr = AgentManager(
+            tmp_path,
+            _broadcast,
+            agy_binary=str(fake_agy),
+            brain_dir=brain_dir,
+            codex_sessions_dir=tmp_path / "no_codex",
+        )
         assert mgr.is_available is True
 
         ext = await mgr.list_external_sessions()
@@ -627,7 +659,9 @@ def test_agent_manager_graceful_degradation_streaming_and_transcripts(
     asyncio.run(_run_agent_flow())
 
 
-def test_codex_cli_provider_streaming_resume_and_session_scan(tmp_path: Path) -> None:
+def test_codex_cli_provider_streaming_resume_and_session_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # 1. Codex NDJSON event extraction
     evs_start, tid, _ = _extract_stream_events(
         json.dumps({"type": "thread.started", "thread_id": "thr-001"})
@@ -693,6 +727,12 @@ def test_codex_cli_provider_streaming_resume_and_session_scan(tmp_path: Path) ->
 
     async def _noop_broadcast(_ev: dict) -> None:
         return None
+
+    async def _no_live_sessions(_self: AgentManager, limit: int = 20) -> list[dict]:
+        """Isolate the unit test from any live local Antigravity ConversationService."""
+        return []
+
+    monkeypatch.setattr(AgentManager, "_fetch_conversation_service_sessions", _no_live_sessions)
 
     async def _run_codex_flow() -> None:
         mgr = AgentManager(
@@ -855,11 +895,14 @@ def test_google_workspace_connectors_and_token_refresh(
     # Open task + task completed today are visible; 5-day-old completed task is hidden
     assert len(p.data) == 2
     assert p.meta["hidden_completed"] == 1
+    assert p.data[0]["text"] == "Buy groceries"
+    assert p.data[0]["tags"] == ["home"]
     assert p.data[0]["due"] == "2026-12-15"
 
     p_added = mutate_source(gt_cfg, "add", {"text": "Book flights @2026-12-20"}, tmp_path)
     assert len(p_added.data) == 3
-    assert any(i["due"] == "2026-12-20" for i in p_added.data)
+    added_gt = next(i for i in p_added.data if i["due"] == "2026-12-20")
+    assert added_gt["text"] == "Book flights"
 
     p_toggled = mutate_source(gt_cfg, "toggle", {"id": "t1", "done": True}, tmp_path)
     assert next(i for i in p_toggled.data if i["id"] == "t1")["done"] is True
@@ -967,3 +1010,38 @@ tabs:
             assert client.get("/api/dashboard").status_code == 401
     finally:
         monkeypatch.delenv("DAZZLE_PASSWORD", raising=False)
+
+
+def test_graceful_exit_closes_open_websockets(tmp_path: Path) -> None:
+    """Verify _DazzleServer.handle_exit closes active WebSocket subscribers before Uvicorn waits."""
+    import signal
+    import uvicorn
+
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text(
+        """
+server:
+  title: Graceful Shutdown Test
+  db_path: cache.db
+sources: {}
+tabs:
+  - name: Main
+    grid: { rows: 1, cols: 1 }
+    panels:
+      - title: Note
+        visual: { type: html, html: "<p>ok</p>" }
+""",
+        encoding="utf-8",
+    )
+    app = create_app(cfg_file)
+    server = _DazzleServer(uvicorn.Config(app), app.state.engine)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as ws:
+            assert ws.receive_json() == {"type": "connected"}
+            server.handle_exit(signal.SIGINT, None)
+            assert server.should_exit is True
+            assert app.state.engine.is_shutting_down is True
+            # Server sends close frame (1001 Going Away) promptly instead of hanging until timeout.
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_json()
+            assert exc_info.value.code == 1001

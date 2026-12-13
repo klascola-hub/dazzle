@@ -22,7 +22,13 @@ import markdown
 from dazzle.config import SourceConfig, resolve_path
 from dazzle.models import SourcePayload, utc_now_iso
 from dazzle.sources.file import _coerce_value, _render_markdown_sections
-from dazzle.sources.todo_md import parse_retention_days, should_show_completed_task
+from dazzle.sources.todo_md import (
+    _DUE_RE,
+    parse_retention_days,
+    should_show_completed_task,
+    strip_due_token,
+    strip_tag_tokens,
+)
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -39,7 +45,6 @@ DEFAULT_GOOGLE_SCOPES = [
 ]
 
 _TAG_RE = re.compile(r"(?:^|\s)#([A-Za-z0-9_-]+)")
-_DUE_RE = re.compile(r"(?:due:|@)(\d{4}-\d{2}-\d{2})")
 _GOOGLE_ID_RE = re.compile(r"/d/([A-Za-z0-9_-]+)")
 _DRIVE_FOLDER_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 
@@ -370,13 +375,18 @@ def fetch_google_tasks(source_cfg: SourceConfig, base_dir: Path) -> SourcePayloa
                 hidden_completed += 1
                 continue
 
+        # Strip redundant inline due and #tag tokens from display text while keeping raw titles in Google Tasks.
+        display_title = strip_due_token(title) if due_str else title
+        tags = _TAG_RE.findall(display_title)
+        if tags:
+            display_title = strip_tag_tokens(display_title)
         items.append(
             {
                 "id": str(task["id"]),
-                "text": title,
+                "text": display_title or title,
                 "done": done,
                 "section": list_title,
-                "tags": _TAG_RE.findall(title),
+                "tags": tags,
                 "due": due_str,
                 "completed_at": completed_str if done else None,
                 "notes": task.get("notes") or "",
@@ -420,8 +430,10 @@ def mutate_google_tasks(
             text = str(payload.get("text", "")).strip()
             if not text:
                 raise ValueError("Task text cannot be empty.")
-            body: dict[str, Any] = {"title": text}
             due_match = _DUE_RE.search(text)
+            clean_title = strip_due_token(text) if due_match else text
+            # Keep the raw text only if stripping the due token would leave an empty title.
+            body: dict[str, Any] = {"title": clean_title or text}
             if due_match:
                 body["due"] = f"{due_match.group(1)}T00:00:00.000Z"
             if payload.get("notes"):

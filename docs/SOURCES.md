@@ -67,7 +67,7 @@ headers:
 
 ## 2. To-Do & Checklist Sources
 
-Both `todo_markdown` and `google_tasks` share Dazzle's interactive `checklist` visual panel (add, check off, delete, filter by `All` / `Open` / `Done`).
+Both `todo_markdown` and `google_tasks` share Dazzle's interactive `checklist` visual panel (add, check off, delete, filter by `All` / `Open` / `Done`, dedicated **Tag** and right-aligned **Due** columns, and click-to-sort by tag or due date while keeping tasks grouped under their original headings).
 
 ### `todo_markdown` (Bidirectional Markdown Checklist)
 
@@ -486,7 +486,7 @@ Each tab under `tabs:` has a `grid: { rows: 2, cols: 2 }` and a list of `panels:
 
 | Visual `type` | Needs `source`? | Key Options |
 | :--- | :--- | :--- |
-| `checklist` | Yes | Interactive To-Do list (`todo_markdown` or `google_tasks`). |
+| `checklist` | Yes | Interactive To-Do list (`todo_markdown` or `google_tasks`) with dedicated **Tag** and right-aligned **Due** columns sortable per heading. |
 | `markdown_card` | Yes | `collapsible: true\|false` — renders frontmatter status pills & collapsible `##` sections. |
 | `chart` | Yes | `chart_type: line\|bar\|area\|scatter\|sparkline`, `x`, `y` (string or list), `x_title`, `y_title`, `use_history`, `thresholds: { warn, alert, direction }`, or custom `python_chart: plugins/file.py:fn`. |
 | `kpi` | Yes | `value_field`, `label`, `prefix`, `suffix`, `decimals`, `thresholds`. |

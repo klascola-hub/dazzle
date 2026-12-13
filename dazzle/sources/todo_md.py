@@ -27,8 +27,8 @@ _HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
 # Matches inline hashtags like "#planning" or "#tech-debt".
 _TAG_RE = re.compile(r"(?:^|\s)#([A-Za-z0-9_-]+)")
 
-# Matches due dates written as "due:YYYY-MM-DD" or "@YYYY-MM-DD".
-_DUE_RE = re.compile(r"(?:due:|@)(\d{4}-\d{2}-\d{2})")
+# Matches standalone due dates written as "due:YYYY-MM-DD" or "@YYYY-MM-DD".
+_DUE_RE = re.compile(r"(?:^|\s)(?:due:|@)(\d{4}-\d{2}-\d{2})\b")
 
 # Matches completion dates written as "done:YYYY-MM-DD", "@done(YYYY-MM-DD)", or "✅ YYYY-MM-DD".
 _COMPLETED_RE = re.compile(r"(?:^|\s)(?:done:|@done\(|✅\s*)(\d{4}-\d{2}-\d{2})\)?")
@@ -141,6 +141,34 @@ def _strip_completion_stamp(text: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
+def strip_due_token(text: str) -> str:
+    """Remove any ``due:YYYY-MM-DD`` or ``@YYYY-MM-DD`` token from task display text.
+
+    Args:
+        text: Raw task text that may contain an inline due-date token.
+
+    Returns:
+        Task text with inline due-date tokens removed and whitespace normalized.
+    """
+    cleaned = _DUE_RE.sub("", text)
+    # Collapse accidental double spaces left behind if the token was mid-line.
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def strip_tag_tokens(text: str) -> str:
+    """Remove inline ``#tag`` tokens from task display text.
+
+    Args:
+        text: Raw task text that may contain inline hashtags.
+
+    Returns:
+        Task text with inline hashtags removed and whitespace normalized.
+    """
+    cleaned = _TAG_RE.sub("", text)
+    # Collapse accidental double spaces left behind if a tag was mid-line.
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
 def _extract_completion_date(text: str) -> str | None:
     """Extract the ``YYYY-MM-DD`` completion date from a Markdown task line, if present.
 
@@ -177,8 +205,15 @@ def _parse_markdown_todos(text: str) -> list[dict[str, Any]]:
         raw_text = match.group(3).strip()
         completed_at = _extract_completion_date(raw_text) if done else None
         display_text = _strip_completion_stamp(raw_text) if completed_at else raw_text
-        tags = _TAG_RE.findall(display_text)
         due_match = _DUE_RE.search(display_text)
+        due_date = due_match.group(1) if due_match else None
+        if due_date:
+            # Strip the raw due token from display text so the UI only shows the styled due badge.
+            display_text = strip_due_token(display_text)
+        tags = _TAG_RE.findall(display_text)
+        if tags:
+            # Strip inline #tags from display text so they render cleanly in the dedicated Tag column.
+            display_text = strip_tag_tokens(display_text)
         items.append(
             {
                 "id": f"line_{line_no}",
@@ -187,7 +222,7 @@ def _parse_markdown_todos(text: str) -> list[dict[str, Any]]:
                 "done": done,
                 "section": current_section,
                 "tags": tags,
-                "due": due_match.group(1) if due_match else None,
+                "due": due_date,
                 "completed_at": completed_at,
             }
         )

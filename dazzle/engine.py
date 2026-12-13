@@ -79,24 +79,53 @@ class DashboardEngine:
         self._source_locks: dict[str, asyncio.Lock] = {}
         self._watched_sources: dict[Path, set[str]] = {}
         self._watched_plugin_files: set[Path] = set()
+        self._shutting_down = False
         self.agent_manager = AgentManager(self.base_dir, self.broadcast)
+
+    @property
+    def is_shutting_down(self) -> bool:
+        """Return ``True`` once shutdown has been signaled to WebSocket subscribers."""
+        return self._shutting_down
 
     # --- Lifecycle -----------------------------------------------------------------
 
     async def start(self) -> None:
         """Start background source polling tasks and the watchdog filesystem observer."""
+        self._shutting_down = False
         self._loop = asyncio.get_running_loop()
         self._start_schedulers()
         self._start_watcher()
 
+    def close_subscribers(self) -> None:
+        """Signal all active WebSocket subscriber loops to close cleanly on shutdown.
+
+        Safe to call from OS signal handlers (such as ``SIGINT`` / ``SIGTERM``)
+        because it schedules queue notifications via ``call_soon_threadsafe``.
+        """
+        self._shutting_down = True
+
+        def _signal_all() -> None:
+            for queue in list(self._subscribers):
+                # Evict queued events if a slow client filled the buffer so None is never dropped.
+                while queue.full():
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                try:
+                    # Sentinel None signals open WebSocket loops to terminate cleanly on shutdown.
+                    queue.put_nowait(None)  # type: ignore[arg-type]
+                except asyncio.QueueFull:
+                    pass
+
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(_signal_all)
+        else:
+            _signal_all()
+
     async def stop(self) -> None:
         """Gracefully close WebSocket subscribers, agent subprocesses, schedulers, and SQLite."""
-        for queue in list(self._subscribers):
-            try:
-                # Sentinel None signals open WebSocket loops to terminate cleanly on shutdown.
-                queue.put_nowait(None)  # type: ignore[arg-type]
-            except asyncio.QueueFull:
-                pass
+        self.close_subscribers()
         await self.agent_manager.stop_all()
         await self._stop_schedulers()
         self._stop_watcher()

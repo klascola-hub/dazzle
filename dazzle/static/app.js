@@ -4,6 +4,7 @@
     activeTab: 0,
     tableState: {}, // panelId -> { query, sortCol, sortDir }
     todoFilter: {}, // panelId -> 'all' | 'open' | 'done'
+    todoSort: {}, // panelId -> { col: null | 'tag' | 'due', dir: 1 | -1 }
     agentState: {}, // panelId -> { selectedId, view, statusData, sessionDetail, externalItem }
     agentHooks: {}, // panelId -> { onEvent, onSessionsUpdated }
     panelTimers: [], // Interval IDs cleared whenever the active tab re-renders
@@ -524,7 +525,69 @@
     }
   }
 
-  /** Render a bidirectional checklist panel with completion-date badges and hidden-archive counts. */
+  /**
+   * Remove inline due-date tokens (due:YYYY-MM-DD or @YYYY-MM-DD) from task text
+   * so due dates only render once via the styled badge.
+   *
+   * @param {string} text - Raw or cached task text.
+   * @returns {string} Cleaned task text without redundant inline due tokens.
+   */
+  function stripDueToken(text) {
+    return String(text || "")
+      .replace(/(?:^|\s)(?:due:|@)\d{4}-\d{2}-\d{2}\b/g, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
+
+  /**
+   * Remove inline #tag tokens from task text so tags only render in the Tag column.
+   *
+   * @param {string} text - Raw or cached task text.
+   * @returns {string} Cleaned task text without inline hashtags.
+   */
+  function stripTagTokens(text) {
+    return String(text || "")
+      .replace(/(?:^|\s)#[A-Za-z0-9_-]+/g, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
+
+  /**
+   * Compare two checklist entries by tag or due date while always placing
+   * entries missing that field at the bottom of their heading group.
+   *
+   * @param {{item: object, origIdx: number}} a - First task entry with original index.
+   * @param {{item: object, origIdx: number}} b - Second task entry with original index.
+   * @param {"tag"|"due"} col - Active sort column.
+   * @param {1|-1} dir - Sort direction (1 = ascending, -1 = descending).
+   * @returns {number} Standard comparator result.
+   */
+  function compareTodoEntries(a, b, col, dir) {
+    const getSortKey = (entry) => {
+      if (col === "due") {
+        return entry.item.due ? String(entry.item.due) : "";
+      }
+      if (col === "tag") {
+        const tags = Array.isArray(entry.item.tags) ? entry.item.tags : [];
+        if (!tags.length) return "";
+        return [...tags]
+          .map((t) => String(t).toLowerCase())
+          .sort()
+          .join(" ");
+      }
+      return "";
+    };
+    const av = getSortKey(a);
+    const bv = getSortKey(b);
+    // Keep undated/untagged tasks below tasks that have a value regardless of sort direction.
+    if (!av && !bv) return a.origIdx - b.origIdx;
+    if (!av) return 1;
+    if (!bv) return -1;
+    const cmp = av.localeCompare(bv) * dir;
+    return cmp !== 0 ? cmp : a.origIdx - b.origIdx;
+  }
+
+  /** Render a bidirectional checklist panel with Tag/Due columns and per-heading sorting. */
   function renderChecklist(panel, body) {
     const payload = panel.data;
     if (!payload) {
@@ -535,7 +598,7 @@
     const items = payload.items || [];
     const editable = Boolean(payload.meta?.editable);
     const hiddenCompleted = Number(payload.meta?.hidden_completed || 0);
-    const activeFilter = state.todoFilter[panel.id] || "all";
+    const sortState = (state.todoSort[panel.id] ||= { col: null, dir: 1 });
 
     if (editable) {
       const controls = document.createElement("form");
@@ -561,9 +624,10 @@
 
     const filters = document.createElement("div");
     filters.className = "todo-filters";
+    const filterButtons = [];
     ["all", "open", "done"].forEach((mode) => {
       const pill = document.createElement("button");
-      pill.className = `filter-pill${activeFilter === mode ? " active" : ""}`;
+      pill.type = "button";
       const label =
         mode === "all"
           ? `All (${items.length})`
@@ -573,9 +637,10 @@
       pill.textContent = label;
       pill.addEventListener("click", () => {
         state.todoFilter[panel.id] = mode;
-        render();
+        drawChecklist();
       });
       filters.appendChild(pill);
+      filterButtons.push({ mode, pill });
     });
     if (hiddenCompleted > 0) {
       const note = document.createElement("span");
@@ -587,87 +652,229 @@
     }
     body.appendChild(filters);
 
-    const visible = items.filter((item) => {
-      if (activeFilter === "open") return !item.done;
-      if (activeFilter === "done") return item.done;
-      return true;
-    });
+    const listHost = document.createElement("div");
+    listHost.className = "todo-list-host";
+    body.appendChild(listHost);
 
-    if (!visible.length) {
-      const empty = document.createElement("div");
-      empty.className = "empty-state";
-      empty.textContent = "No tasks match this filter.";
-      body.appendChild(empty);
-      return;
+    /** Toggle sort state for a checklist column (asc → desc → original file order). */
+    function cycleTodoSort(col) {
+      if (sortState.col !== col) {
+        sortState.col = col;
+        sortState.dir = 1;
+      } else if (sortState.dir === 1) {
+        sortState.dir = -1;
+      } else {
+        sortState.col = null;
+        sortState.dir = 1;
+      }
+      drawChecklist();
     }
 
-    let lastSection = null;
-    visible.forEach((item) => {
-      if (item.section && item.section !== lastSection) {
-        const sec = document.createElement("div");
-        sec.className = "todo-section";
-        sec.textContent = item.section;
-        body.appendChild(sec);
-        lastSection = item.section;
-      }
-
-      const row = document.createElement("div");
-      row.className = `todo-item${item.done ? " done" : ""}`;
-
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.checked = Boolean(item.done);
-      cb.disabled = !editable;
-      cb.addEventListener("change", () => {
-        sendSourceAction(panel.source, "toggle", {
-          id: item.id,
-          line_no: item.line_no,
-          done: cb.checked,
-        });
+    /** Render the checklist table grouped by original Markdown headings with optional per-heading sort. */
+    function drawChecklist() {
+      const activeFilter = state.todoFilter[panel.id] || "all";
+      filterButtons.forEach(({ mode, pill }) => {
+        pill.className = `filter-pill${activeFilter === mode ? " active" : ""}`;
       });
-      row.appendChild(cb);
 
-      const textSpan = document.createElement("span");
-      textSpan.className = "todo-text";
-      textSpan.textContent = item.text;
-      if (Array.isArray(item.tags)) {
-        item.tags.forEach((tag) => {
-          const tg = document.createElement("span");
-          tg.className = "todo-tag";
-          tg.textContent = `#${tag}`;
-          textSpan.appendChild(tg);
+      listHost.innerHTML = "";
+
+      const visible = items.filter((item) => {
+        if (activeFilter === "open") return !item.done;
+        if (activeFilter === "done") return item.done;
+        return true;
+      });
+
+      if (!visible.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "No tasks match this filter.";
+        listHost.appendChild(empty);
+        return;
+      }
+
+      // Preserve the exact heading order from the Markdown file and sort only within each heading.
+      const groups = [];
+      const groupMap = new Map();
+      visible.forEach((item, idx) => {
+        const secKey = item.section || "";
+        if (!groupMap.has(secKey)) {
+          const grp = { section: secKey, entries: [] };
+          groupMap.set(secKey, grp);
+          groups.push(grp);
+        }
+        groupMap.get(secKey).entries.push({ item, origIdx: idx });
+      });
+
+      if (sortState.col) {
+        groups.forEach((grp) => {
+          grp.entries.sort((a, b) => compareTodoEntries(a, b, sortState.col, sortState.dir));
         });
       }
-      if (item.due) {
-        const due = document.createElement("span");
-        due.className = "todo-due";
-        due.textContent = `due:${item.due}`;
-        textSpan.appendChild(due);
+
+      const table = document.createElement("table");
+      table.className = "todo-table";
+      const colSpan = editable ? 5 : 4;
+
+      const thead = document.createElement("thead");
+      const headerRow = document.createElement("tr");
+
+      const thCheck = document.createElement("th");
+      thCheck.className = "todo-col-check";
+      headerRow.appendChild(thCheck);
+
+      const thTask = document.createElement("th");
+      thTask.className = "todo-col-task";
+      thTask.textContent = "Task";
+      headerRow.appendChild(thTask);
+
+      /** Build a clickable, keyboard-accessible sortable column header cell. */
+      function buildSortHeader(colKey, label, extraClass) {
+        const th = document.createElement("th");
+        const isActive = sortState.col === colKey;
+        th.className = `${extraClass} todo-sortable${isActive ? " active" : ""}`;
+        th.tabIndex = 0;
+        th.setAttribute("role", "button");
+        th.setAttribute(
+          "aria-sort",
+          isActive ? (sortState.dir === 1 ? "ascending" : "descending") : "none"
+        );
+        th.title = `Click to sort within each heading by ${label.toLowerCase()} (asc → desc → original order)`;
+
+        const lbl = document.createElement("span");
+        lbl.textContent = label;
+        const indicator = document.createElement("span");
+        indicator.className = "todo-sort-indicator";
+        indicator.textContent = isActive ? (sortState.dir === 1 ? "▲" : "▼") : "⇅";
+        th.append(lbl, indicator);
+
+        th.addEventListener("click", () => cycleTodoSort(colKey));
+        th.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            cycleTodoSort(colKey);
+          }
+        });
+        return th;
       }
-      if (item.done && item.completed_at) {
-        const doneBadge = document.createElement("span");
-        doneBadge.className = "todo-done-date";
-        doneBadge.textContent = `done:${item.completed_at}`;
-        textSpan.appendChild(doneBadge);
-      }
-      row.appendChild(textSpan);
+
+      headerRow.appendChild(buildSortHeader("tag", "Tag", "todo-col-tag"));
+      headerRow.appendChild(buildSortHeader("due", "Due", "todo-col-due"));
 
       if (editable) {
-        const del = document.createElement("button");
-        del.className = "todo-delete";
-        del.title = "Delete task";
-        del.textContent = "✕";
-        del.addEventListener("click", () => {
-          sendSourceAction(panel.source, "delete", {
-            id: item.id,
-            line_no: item.line_no,
-          });
-        });
-        row.appendChild(del);
+        const thAct = document.createElement("th");
+        thAct.className = "todo-col-action";
+        headerRow.appendChild(thAct);
       }
 
-      body.appendChild(row);
-    });
+      thead.appendChild(headerRow);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+
+      groups.forEach((grp, grpIdx) => {
+        if (grp.section) {
+          const secRow = document.createElement("tr");
+          secRow.className = `todo-section-row${grpIdx === 0 ? " first" : ""}`;
+          const secCell = document.createElement("td");
+          secCell.colSpan = colSpan;
+          secCell.textContent = grp.section;
+          secRow.appendChild(secCell);
+          tbody.appendChild(secRow);
+        }
+
+        grp.entries.forEach(({ item }) => {
+          const row = document.createElement("tr");
+          row.className = `todo-item${item.done ? " done" : ""}`;
+
+          const tdCheck = document.createElement("td");
+          tdCheck.className = "todo-col-check";
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = Boolean(item.done);
+          cb.disabled = !editable;
+          cb.addEventListener("change", () => {
+            sendSourceAction(panel.source, "toggle", {
+              id: item.id,
+              line_no: item.line_no,
+              done: cb.checked,
+            });
+          });
+          tdCheck.appendChild(cb);
+          row.appendChild(tdCheck);
+
+          const tdTask = document.createElement("td");
+          tdTask.className = "todo-col-task";
+          const textSpan = document.createElement("span");
+          textSpan.className = "todo-text";
+          // Strip inline due/tag tokens so they only display in their dedicated columns.
+          let displayText = item.text || "";
+          if (item.due) displayText = stripDueToken(displayText);
+          if (Array.isArray(item.tags) && item.tags.length) {
+            displayText = stripTagTokens(displayText);
+          }
+          textSpan.textContent = displayText;
+          tdTask.appendChild(textSpan);
+          if (item.done && item.completed_at) {
+            const doneBadge = document.createElement("span");
+            doneBadge.className = "todo-done-date";
+            doneBadge.textContent = `done:${item.completed_at}`;
+            tdTask.appendChild(doneBadge);
+          }
+          row.appendChild(tdTask);
+
+          const tdTag = document.createElement("td");
+          tdTag.className = "todo-col-tag";
+          if (Array.isArray(item.tags) && item.tags.length) {
+            const tagWrap = document.createElement("div");
+            tagWrap.className = "todo-tags";
+            item.tags.forEach((tag) => {
+              const tg = document.createElement("span");
+              tg.className = "todo-tag";
+              tg.textContent = `#${tag}`;
+              tagWrap.appendChild(tg);
+            });
+            tdTag.appendChild(tagWrap);
+          }
+          row.appendChild(tdTag);
+
+          const tdDue = document.createElement("td");
+          tdDue.className = "todo-col-due";
+          if (item.due) {
+            const due = document.createElement("span");
+            due.className = "todo-due";
+            due.textContent = item.due;
+            tdDue.appendChild(due);
+          }
+          row.appendChild(tdDue);
+
+          if (editable) {
+            const tdAct = document.createElement("td");
+            tdAct.className = "todo-col-action";
+            const del = document.createElement("button");
+            del.type = "button";
+            del.className = "todo-delete";
+            del.title = "Delete task";
+            del.textContent = "✕";
+            del.addEventListener("click", () => {
+              sendSourceAction(panel.source, "delete", {
+                id: item.id,
+                line_no: item.line_no,
+              });
+            });
+            tdAct.appendChild(del);
+            row.appendChild(tdAct);
+          }
+
+          tbody.appendChild(row);
+        });
+      });
+
+      table.appendChild(tbody);
+      listHost.appendChild(table);
+    }
+
+    drawChecklist();
   }
 
   /** Render Markdown documents with YAML frontmatter pills and collapsible ## sections. */

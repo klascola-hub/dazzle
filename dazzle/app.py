@@ -12,6 +12,7 @@ import urllib.parse
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import plotly
@@ -349,6 +350,9 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
             if not expected_pw or not auth.verify_session_token(token, expected_pw):
                 await ws.close(code=4401)
                 return
+        if engine.is_shutting_down:
+            await ws.close(code=1001)
+            return
         await ws.accept()
         queue = engine.subscribe()
         try:
@@ -356,7 +360,11 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
             while True:
                 event = await queue.get()
                 if event is None:
-                    await ws.close()
+                    try:
+                        # Close with 1001 ("Going Away") so clients recognize a clean server shutdown.
+                        await ws.close(code=1001)
+                    except (WebSocketDisconnect, RuntimeError):
+                        pass
                     break
                 await ws.send_json(event)
         except (WebSocketDisconnect, asyncio.CancelledError):
@@ -382,6 +390,22 @@ def _open_browser_when_ready(host: str, port: int, url: str) -> None:
         webbrowser.open(url)
 
     threading.Thread(target=_worker, name="dazzle-open-browser", daemon=True).start()
+
+
+class _DazzleServer(uvicorn.Server):
+    """Uvicorn server subclass that closes live WebSockets immediately on exit signals."""
+
+    def __init__(self, config: uvicorn.Config, engine: DashboardEngine) -> None:
+        """Bind Uvicorn configuration to Dazzle's engine for clean WebSocket shutdown."""
+        super().__init__(config)
+        self._engine = engine
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        """Signal open WebSocket loops to close on SIGINT/SIGTERM before Uvicorn waits on them."""
+        # Uvicorn waits for active connections before calling FastAPI lifespan shutdown,
+        # so waking WebSocket queues here avoids a timeout error when browser tabs are open.
+        self._engine.close_subscribers()
+        super().handle_exit(sig, frame)
 
 
 def main() -> None:
@@ -454,13 +478,19 @@ def main() -> None:
     if args.open:
         _open_browser_when_ready(display_host, port, url)
 
-    uvicorn.run(
+    config = uvicorn.Config(
         app,
         host=host,
         port=port,
         log_level="warning",
         timeout_graceful_shutdown=1,
     )
+    server = _DazzleServer(config, app.state.engine)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        # Match uvicorn.run(): suppress the re-raised SIGINT traceback after graceful shutdown.
+        pass
 
 
 if __name__ == "__main__":

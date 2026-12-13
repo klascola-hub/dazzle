@@ -21,12 +21,29 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1 -CreateShortc
 .venv\Scripts\dazzle --config dashboard.yaml --open
 ```
 
+*(Pass `-Extras "dev"` to include test tools, or `-Extras "dev,mssql"` to also include SQL Server `pyodbc` support.)*
+
 ### Linux / macOS
 
+**Option A — Standard Python `venv` (recommended, no extra tools required):**
 ```bash
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/dazzle --config dashboard.yaml --open
+```
+
+> **Note (Debian / Ubuntu):** If `python3 -m venv` reports that `ensurepip` is unavailable, install the venv package first: `sudo apt install python3-venv`.
+> **Note (Headless / remote server):** Omit `--open` when starting Dazzle over SSH or on a server without a desktop browser (`.venv/bin/dazzle --config dashboard.yaml`).
+
+**Option B — Using `uv` (optional, faster):**
+```bash
+uv venv .venv
 uv pip install -e ".[dev]"
 .venv/bin/dazzle --config dashboard.yaml --open
 ```
+
+**Optional extras:** Replace `".[dev]"` with `.` for runtime dependencies only, or `".[dev,mssql]"` to also install `pyodbc` for SQL Server / ODBC sources. If you prefer activating the environment (`source .venv/bin/activate` on Linux/macOS or `.venv\Scripts\Activate.ps1` on Windows), you can run `dazzle` and `pytest` directly without the `.venv/bin/` prefix.
 
 Then open `http://127.0.0.1:8000` in your browser.
 
@@ -43,16 +60,61 @@ Then open `http://127.0.0.1:8000` in your browser.
    ```
 3. Uncomment the `google_tasks`, `google_sheet`, `google_doc`, or `google_drive` examples in `dashboard.yaml`.
 
-## Home-Network Hosting Mode (Optional)
+## Home-Network Hosting & Remote Access (Optional)
 
-By default, Dazzle binds privately to `127.0.0.1` with no login required (ideal for a work laptop). To access Dazzle from other devices on your home LAN:
+By default, Dazzle binds privately to `127.0.0.1` with no login required (ideal for a local workstation). To run Dazzle on a Linux server and access it from other devices on your home LAN:
 
 1. Create a `.env` file next to `dashboard.yaml`:
    ```env
    DAZZLE_PASSWORD=choose-a-strong-password
    ```
-2. Set `network_access: true` under `server:` in `dashboard.yaml`.
-3. Restart Dazzle — it binds `0.0.0.0` and protects all routes and WebSockets with an `HttpOnly` signed session cookie and `/login` screen.
+2. Set `network_access: true` under `server:` in `dashboard.yaml` (you can also customize `port`, default `8000`, or override via `--host` / `--port`).
+3. Start Dazzle (omitting `--open` on a headless server):
+   ```bash
+   .venv/bin/dazzle --config dashboard.yaml
+   ```
+   Dazzle binds `0.0.0.0` (refusing to start if no password is configured) and protects all routes and WebSockets with an `HttpOnly` signed session cookie and `/login` screen. Open `http://<server-ip>:8000` from another device on your LAN (ensure port `8000` is allowed by your firewall if enabled).
+
+> **Accessing remotely outside your LAN:** Dazzle serves plain HTTP directly. For remote access over the internet, keep it behind an encrypted tunnel or proxy — for example, **Tailscale / WireGuard**, **SSH port forwarding** (`ssh -L 8000:127.0.0.1:8000 user@your-server`, which works even with `network_access: false`), or a reverse proxy with HTTPS (such as Caddy or Nginx).
+
+### Stopping, Restarting, & Running as a Linux Service
+
+Dazzle shuts down cleanly on `SIGINT` (`Ctrl+C`) or `SIGTERM` (`kill <pid>`), stopping file watchers, schedulers, and SQLite gracefully (avoid `kill -9` unless the process is unresponsive).
+
+- **When running in a terminal:** Press `Ctrl+C` to stop, then start again with `.venv/bin/dazzle --config dashboard.yaml` (or your local config, e.g., `dashboard.local.yaml`).
+- **When a restart is needed:**
+  - *No restart needed:* Changes to your `dashboard*.yaml` config or watched files (such as `TODO.md`) hot-reload automatically; changes to frontend files (`dazzle/static/`) only require a browser hard-refresh (`Ctrl+Shift+R`).
+  - *Restart needed:* Changes to Python code under `dazzle/` or environment variables in `.env`.
+- **Running in the background with `systemd` (recommended on a Linux server):**
+  Create `~/.config/systemd/user/dazzle.service` (adjust paths and config filename as needed):
+  ```ini
+  [Unit]
+  Description=Dazzle Personal Dashboard
+  After=network-online.target
+
+  [Service]
+  Type=simple
+  WorkingDirectory=/path/to/dazzle
+  ExecStart=/path/to/dazzle/.venv/bin/dazzle --config dashboard.local.yaml
+  Restart=on-failure
+  RestartSec=3
+
+  [Install]
+  WantedBy=default.target
+  ```
+  Then enable and manage it:
+  ```bash
+  systemctl --user daemon-reload
+  systemctl --user enable --now dazzle
+  # Optional: keep running after SSH logout and auto-start on boot
+  sudo loginctl enable-linger "$USER"
+
+  # Day-to-day management:
+  systemctl --user restart dazzle
+  systemctl --user stop dazzle
+  systemctl --user status dazzle
+  journalctl --user -u dazzle -f
+  ```
 
 ## Built-in Data Sources & Visuals
 
@@ -101,6 +163,8 @@ dazzle/
 ```
 
 ## Running Tests
+
+Requires the `dev` extra (`pip install -e ".[dev]"`):
 
 ```bash
 # Linux / macOS
