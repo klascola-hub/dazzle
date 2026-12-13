@@ -493,8 +493,8 @@ Each tab under `tabs:` has a `grid: { rows: 2, cols: 2 }` and a list of `panels:
 | `kpi` | Yes | `value_field`, `label`, `prefix`, `suffix`, `decimals`, `thresholds`. |
 | `table` | Yes | `columns` (optional list), `max_rows` (default `200`). Searchable & sortable; HTTP(S) URLs auto-link. |
 | `html` | Optional | Inline `html: "..."`, external `iframe_url: "https://..."`, or HTML returned by a source. |
-| `agent` | No | Full interactive AI coding workspace (`agy` / `codex`): `default_provider: auto\|agy\|codex`, `default_cwd`, `default_mode: plan\|accept-edits\|auto`, `default_model`, `show_external_sessions`. |
-| `agent_monitor` | No | **Read-only compact AI progress monitor** designed for a 1×1 Overview frame. Shows live status dots, running/waiting counts, streaming tool/assistant previews, and an `"Open AI Tab →"` button. Options: `show_external_sessions` (default `true`), `max_sessions` (default `8`), `agent_tab` (optional target tab name). *(You can also enable this mode on `type: agent` by setting `read_only: true`.)* |
+| `agent` | No | Full interactive AI coding workspace (`agy` / `codex`): `default_provider: auto\|agy\|codex`, `default_cwd`, `default_mode: plan\|accept-edits\|auto`, `default_model`, `show_external_sessions`. Displays live `Working…` elapsed banners, mid-turn transcript streaming, Markdown-formatted replies, per-session token counts, and an on-demand **Quota** drawer (`agy usage --json`). |
+| `agent_monitor` | No | **Read-only compact AI progress monitor** designed for a 1×1 Overview frame. Scans local `agy` CLI (`~/.gemini/antigravity-cli/brain` & `~/.gemini/antigravity/brain`) and Codex transcripts plus Dazzle-managed runs; shows live status dots, turn counts, per-session token totals, tool/assistant progress previews, clickable session cards that open the full conversation transcript in the `AI Agent` tab, and an `"Open AI Tab →"` button. Options: `show_external_sessions` (default `true`), `max_sessions` (default `8`), `agent_tab` (optional target tab name). *(You can also enable this mode on `type: agent` by setting `read_only: true`.)* |
 
 ### Custom Python Plotly Charts (`python_chart`)
 

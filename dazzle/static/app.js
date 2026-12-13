@@ -5,8 +5,9 @@
     tableState: {}, // panelId -> { query, sortCol, sortDir }
     todoFilter: {}, // panelId -> 'all' | 'open' | 'done'
     todoSort: {}, // panelId -> { col: null | 'tag' | 'due', dir: 1 | -1 }
-    agentState: {}, // panelId -> { selectedId, view, statusData, sessionDetail, externalItem }
+    agentState: {}, // panelId -> { selectedId, view, statusData, sessionDetail, externalItem, externalDetail }
     agentHooks: {}, // panelId -> { onEvent, onSessionsUpdated }
+    pendingAgentSelection: null, // { origin: 'Managed'|'Terminal', id, item } from monitor card click
     panelTimers: [], // Interval IDs cleared whenever the active tab re-renders
     resizeObservers: [],
     ws: null,
@@ -986,6 +987,133 @@
   }
 
   /** Convert a single streamed AI agent event into a DOM node for the transcript log. */
+  /** Convert inline Markdown tokens inside already-HTML-escaped text safely. */
+  function formatInlineMarkdown(escapedLine) {
+    // Protect inline `code` spans first so bold/italic/link regexes don't mangle code text.
+    const codeTokens = [];
+    let out = escapedLine.replace(/`([^`]+)`/g, (_m, code) => {
+      const idx = codeTokens.length;
+      codeTokens.push(`<code>${code}</code>`);
+      return `\u0000CODE${idx}\u0000`;
+    });
+
+    // Convert Markdown links: clickable external links for http(s), clean code chip for file:// links.
+    out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, href) => {
+      if (/^https?:\/\//i.test(href)) {
+        return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      }
+      if (/^file:\/\//i.test(href)) {
+        return `<code class="agent-file-ref">${label}</code>`;
+      }
+      return label;
+    });
+
+    out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
+
+    return out.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx) => codeTokens[Number(idx)] || "");
+  }
+
+  /** Render agent Markdown replies into XSS-safe HTML (headings, lists, code blocks, inline formatting). */
+  function renderAgentMarkdown(rawText) {
+    const src = String(rawText || "").replace(/\r\n?/g, "\n");
+    const lines = src.split("\n");
+    const html = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // Fenced code block (```lang ... ```)
+      const fenceMatch = line.match(/^```([^\s`]*)\s*$/);
+      if (fenceMatch) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1; // skip closing fence
+        html.push(`<pre class="agent-md-pre"><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+        continue;
+      }
+
+      if (!line.trim()) {
+        i += 1;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^(?:---|\*\*\*|___)\s*$/.test(line.trim())) {
+        html.push("<hr />");
+        i += 1;
+        continue;
+      }
+
+      // Headings (# through ####)
+      const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+      if (headingMatch) {
+        const level = Math.min(4, headingMatch[1].length);
+        html.push(`<h${level + 2}>${formatInlineMarkdown(escapeHtml(headingMatch[2].trim()))}</h${level + 2}>`);
+        i += 1;
+        continue;
+      }
+
+      // Blockquote (> ...)
+      if (/^>\s?/.test(line)) {
+        const quoteLines = [];
+        while (i < lines.length && /^>\s?/.test(lines[i])) {
+          quoteLines.push(formatInlineMarkdown(escapeHtml(lines[i].replace(/^>\s?/, ""))));
+          i += 1;
+        }
+        html.push(`<blockquote>${quoteLines.join("<br />")}</blockquote>`);
+        continue;
+      }
+
+      // Unordered list (- or *)
+      if (/^\s*[-*]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+          items.push(`<li>${formatInlineMarkdown(escapeHtml(lines[i].replace(/^\s*[-*]\s+/, "")))}</li>`);
+          i += 1;
+        }
+        html.push(`<ul>${items.join("")}</ul>`);
+        continue;
+      }
+
+      // Ordered list (1. ...)
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push(`<li>${formatInlineMarkdown(escapeHtml(lines[i].replace(/^\s*\d+\.\s+/, "")))}</li>`);
+          i += 1;
+        }
+        html.push(`<ol>${items.join("")}</ol>`);
+        continue;
+      }
+
+      // Normal paragraph (group consecutive plain lines until blank line or block boundary)
+      const paraLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !/^```/.test(lines[i]) &&
+        !/^#{1,4}\s+/.test(lines[i]) &&
+        !/^>\s?/.test(lines[i]) &&
+        !/^\s*[-*]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !/^(?:---|\*\*\*|___)\s*$/.test(lines[i].trim())
+      ) {
+        paraLines.push(formatInlineMarkdown(escapeHtml(lines[i])));
+        i += 1;
+      }
+      html.push(`<p>${paraLines.join("<br />")}</p>`);
+    }
+
+    return html.join("");
+  }
+
+  /** Build one DOM element for a normalized agent conversation event. */
   function buildAgentEventEl(ev) {
     const item = document.createElement("div");
     item.className = `agent-ev agent-ev-${ev.kind || "assistant"}`;
@@ -1030,7 +1158,7 @@
     const labelMap = {
       user: "You",
       assistant: "Agent",
-      result: "Result",
+      result: "Agent",
       attention: "Attention Needed",
       error: "Error",
       system: "System",
@@ -1040,10 +1168,110 @@
     head.textContent = labelMap[ev.kind] || ev.kind || "Agent";
 
     const content = document.createElement("div");
-    content.className = "agent-ev-text";
-    content.textContent = ev.text || "";
+    if (ev.kind === "assistant" || ev.kind === "result") {
+      content.className = "agent-ev-md";
+      content.innerHTML = renderAgentMarkdown(ev.text || "");
+    } else {
+      content.className = "agent-ev-text";
+      content.textContent = ev.text || "";
+    }
     item.append(head, content);
+
+    if (ev.meta && typeof ev.meta === "object") {
+      const metaBits = [];
+      if (typeof ev.meta.num_turns === "number") {
+        metaBits.push(`${ev.meta.num_turns} turn${ev.meta.num_turns === 1 ? "" : "s"}`);
+      }
+      if (typeof ev.meta.duration_seconds === "number" && ev.meta.duration_seconds > 0) {
+        metaBits.push(`${ev.meta.duration_seconds.toFixed(1)}s`);
+      }
+      if (metaBits.length) {
+        const foot = document.createElement("div");
+        foot.className = "agent-ev-meta";
+        foot.textContent = metaBits.join(" · ");
+        item.appendChild(foot);
+      }
+    }
     return item;
+  }
+
+  /** Format a raw token count into a compact human-readable string (e.g. "733K", "8.3M"). */
+  function formatTokenCount(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
+    if (num >= 10_000) return `${Math.round(num / 1000)}K`;
+    if (num >= 1_000) return `${(num / 1000).toFixed(1)}K`;
+    return String(Math.round(num));
+  }
+
+  /** Format a session `usage` object into a compact inline summary (e.g. "733K tok"). */
+  function formatUsageInline(usage, { detailed = false } = {}) {
+    if (!usage || typeof usage !== "object") return "";
+    const input = Number(usage.input_tokens || 0);
+    const output = Number(usage.output_tokens || 0);
+    const cached = Number(usage.cache_read_tokens || 0);
+    const total = Number(usage.total_tokens || input + output);
+    if (total <= 0 && cached <= 0) return "";
+    const mainLabel = `${formatTokenCount(total || cached)} tok`;
+    if (!detailed) return mainLabel;
+    const parts = [];
+    if (input > 0) parts.push(`${formatTokenCount(input)} in`);
+    if (output > 0) parts.push(`${formatTokenCount(output)} out`);
+    if (cached > 0) parts.push(`${formatTokenCount(cached)} cached`);
+    return parts.length ? `${mainLabel} (${parts.join(" · ")})` : mainLabel;
+  }
+
+  /** Build a full comma-formatted token breakdown string for hover tooltips. */
+  function formatUsageTooltip(usage) {
+    if (!usage || typeof usage !== "object") return "";
+    const bits = [];
+    if (usage.input_tokens) bits.push(`Input: ${Number(usage.input_tokens).toLocaleString()}`);
+    if (usage.output_tokens) bits.push(`Output: ${Number(usage.output_tokens).toLocaleString()}`);
+    if (usage.thinking_tokens) bits.push(`Thinking: ${Number(usage.thinking_tokens).toLocaleString()}`);
+    if (usage.cache_read_tokens) bits.push(`Cache read: ${Number(usage.cache_read_tokens).toLocaleString()}`);
+    return bits.join(" · ");
+  }
+
+  /** Format a future ISO-8601 reset timestamp into a concise countdown (e.g. "resets in 3h 24m"). */
+  function formatResetCountdown(isoString) {
+    if (!isoString) return "";
+    const targetMs = Date.parse(isoString);
+    if (!Number.isFinite(targetMs)) return "";
+    const diffSec = Math.floor((targetMs - Date.now()) / 1000);
+    if (diffSec <= 0) return "resets soon";
+    const days = Math.floor(diffSec / 86400);
+    const hours = Math.floor((diffSec % 86400) / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    if (days > 0) return `resets in ${days}d ${hours}h`;
+    if (hours > 0) return `resets in ${hours}h ${mins}m`;
+    return `resets in ${Math.max(1, mins)}m`;
+  }
+
+  /** Format an elapsed duration in seconds (e.g. "14s", "1m 05s"). */
+  function formatElapsedSeconds(totalSec) {
+    const sec = Math.max(0, Math.floor(totalSec));
+    if (sec < 60) return `${sec}s`;
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return `${mins}m ${String(rem).padStart(2, "0")}s`;
+  }
+
+  /** Build an animated "Working…" status banner with live elapsed timer for active agent turns. */
+  function buildWorkingBanner(startedIso, activityText) {
+    const wrap = document.createElement("div");
+    wrap.className = "agent-working-banner";
+    const startMs = startedIso ? Date.parse(startedIso) : Date.now();
+    wrap.dataset.startMs = String(Number.isFinite(startMs) ? startMs : Date.now());
+    wrap.dataset.lastActivityMs = String(Date.now());
+    wrap.innerHTML = `
+      <span class="agent-dot running"></span>
+      <span class="agent-working-text">${escapeHtml(activityText || "Agent is working…")}</span>
+      <span class="agent-working-elapsed">${escapeHtml(
+        formatElapsedSeconds((Date.now() - Number(wrap.dataset.startMs)) / 1000)
+      )}</span>
+    `;
+    return wrap;
   }
 
   /** Format a live streamed agent event into a single-line progress summary. */
@@ -1161,7 +1389,10 @@
           needs_attention: Boolean(s.needs_attention),
           snippet: mState.liveSnippets[s.id] || s.last_event_text || s.cwd || "",
           updated_at: s.updated_at,
+          turn_count: null,
+          usage: s.usage || null,
           origin: "Managed",
+          raw: s,
         })),
         ...external.map((e) => ({
           id: e.id,
@@ -1171,7 +1402,10 @@
           needs_attention: Boolean(e.needs_attention),
           snippet: e.preview || e.cwd || "",
           updated_at: e.updated_at,
+          turn_count: typeof e.turn_count === "number" ? e.turn_count : null,
+          usage: e.usage || null,
           origin: "Terminal",
+          raw: e,
         })),
       ];
 
@@ -1199,13 +1433,18 @@
         return;
       }
 
+      const canJumpToAgentTab = targetTabIdx >= 0 && targetTabIdx !== state.activeTab;
+
       shown.forEach((item) => {
-        const card = document.createElement("div");
+        const card = document.createElement(canJumpToAgentTab ? "button" : "div");
+        if (canJumpToAgentTab) {
+          card.type = "button";
+        }
         const isRunning = item.status === "running";
         const isAttention = item.needs_attention || item.status === "waiting_input";
         card.className = `agent-monitor-card${isRunning ? " is-running" : ""}${
           isAttention ? " is-attention" : ""
-        }`;
+        }${canJumpToAgentTab ? " is-clickable" : ""}`;
 
         const dotCls = isRunning
           ? "running"
@@ -1215,6 +1454,13 @@
           ? "error"
           : "idle";
         const statusLabel = isAttention ? "waiting for input" : item.status;
+        const turnMeta =
+          item.turn_count && item.turn_count > 0
+            ? ` · ${item.turn_count} turn${item.turn_count === 1 ? "" : "s"}`
+            : "";
+        const tokLabel = formatUsageInline(item.usage);
+        const tokMeta = tokLabel ? ` · ${tokLabel}` : "";
+        const tokTip = formatUsageTooltip(item.usage);
 
         card.innerHTML = `
           <span class="agent-dot ${dotCls}"></span>
@@ -1238,7 +1484,7 @@
                 : ""
             }
             <div class="agent-monitor-foot">
-              <span>${escapeHtml(item.origin)}</span>
+              <span title="${escapeHtml(tokTip)}">${escapeHtml(item.origin + turnMeta + tokMeta)}</span>
               ${
                 item.updated_at
                   ? `<span class="timestamp" data-iso="${escapeHtml(
@@ -1249,6 +1495,18 @@
             </div>
           </div>
         `;
+        if (canJumpToAgentTab) {
+          card.title = "Open full conversation in the AI Agent tab";
+          card.addEventListener("click", () => {
+            state.pendingAgentSelection = {
+              origin: item.origin,
+              id: item.id,
+              item: item.raw,
+            };
+            state.activeTab = targetTabIdx;
+            render();
+          });
+        }
         listEl.appendChild(card);
       });
     }
@@ -1294,6 +1552,8 @@
       statusData: null,
       sessionDetail: null,
       externalItem: null,
+      externalDetail: null,
+      externalLoading: false,
       provider: cfg.default_provider || "auto",
       cwd: cfg.default_cwd || "",
       mode: cfg.default_mode || "accept-edits",
@@ -1327,8 +1587,20 @@
     syncBtn.textContent = "↻";
     syncBtn.addEventListener("click", () => fetchStatus());
 
-    toolbarActions.append(newBtn, syncBtn);
+    const quotaBtn = document.createElement("button");
+    quotaBtn.className = "agent-btn";
+    quotaBtn.title = "Fetch latest Antigravity account quota usage (`agy usage --json`)";
+    quotaBtn.textContent = "↻ Refresh Quota";
+    quotaBtn.addEventListener("click", async () => {
+      aState.showQuota = true;
+      await fetchQuota(true);
+    });
+
+    toolbarActions.append(quotaBtn, newBtn, syncBtn);
     toolbar.append(statusPill, toolbarActions);
+
+    const quotaDrawer = document.createElement("div");
+    quotaDrawer.className = "agent-quota-drawer hidden";
 
     const split = document.createElement("div");
     split.className = "agent-split";
@@ -1340,10 +1612,116 @@
     main.className = "agent-main";
 
     split.append(sidebar, main);
-    root.append(toolbar, split);
+    root.append(toolbar, quotaDrawer, split);
     body.appendChild(root);
 
     let streamContainer = null;
+
+    /** Render the compact horizontal bar-chart quota strip populated on demand by `/api/agent/usage`. */
+    function renderQuotaDrawer() {
+      if (!aState.showQuota) {
+        quotaDrawer.classList.add("hidden");
+        return;
+      }
+      quotaDrawer.classList.remove("hidden");
+      const q = aState.quotaData;
+
+      const closeBtnHtml = `<button type="button" class="agent-btn agent-quota-close" data-quota-close="1" title="Hide quota bars">✕</button>`;
+
+      if (aState.quotaLoading && !q) {
+        quotaDrawer.innerHTML = `<div class="agent-quota-head"><span>Account Quota</span><div class="agent-toolbar-actions"><span class="agent-monitor-stat">Refreshing…</span>${closeBtnHtml}</div></div>`;
+      } else if (!q) {
+        quotaDrawer.innerHTML = `<div class="agent-quota-head"><span>Account Quota</span>${closeBtnHtml}</div>`;
+      } else if (!q.available) {
+        quotaDrawer.innerHTML = `<div class="agent-quota-head"><span>Account Quota</span><div class="agent-toolbar-actions"><span class="agent-form-err">${escapeHtml(
+          q.error || "Unavailable"
+        )}</span>${closeBtnHtml}</div></div>`;
+      } else {
+        const groups = Array.isArray(q.groups) ? q.groups : [];
+        const updatedLabel = aState.quotaLoading
+          ? "Refreshing…"
+          : `updated ${formatRelativeTime(q.fetched_at)}`;
+        let bodyHtml = "";
+
+        if (groups.length) {
+          bodyHtml = `<div class="agent-quota-groups">${groups
+            .map((grp) => {
+              const rowsHtml = (grp.buckets || [])
+                .map((b) => {
+                  const pct = Math.max(0, Math.min(100, Number(b.remaining_pct ?? 0)));
+                  const displayPct = Math.round(pct);
+                  const tone = pct >= 50 ? "ok" : pct >= 20 ? "warn" : "alert";
+                  const resetStr = formatResetCountdown(b.reset_time);
+                  const tip = [b.name, b.description, resetStr].filter(Boolean).join(" — ");
+                  return `
+                    <div class="agent-quota-row" title="${escapeHtml(tip)}">
+                      <div class="agent-quota-row-top">
+                        <span class="agent-quota-bucket">${escapeHtml(b.label || b.name)}</span>
+                        <span class="agent-quota-pct agent-quota-pct-${tone}">${displayPct}% left</span>
+                      </div>
+                      <div class="agent-quota-track">
+                        <div class="agent-quota-fill agent-quota-fill-${tone}" style="width:${pct}%"></div>
+                      </div>
+                      ${resetStr ? `<div class="agent-quota-reset">${escapeHtml(resetStr)}</div>` : ""}
+                    </div>
+                  `;
+                })
+                .join("");
+              return `
+                <div class="agent-quota-group" title="${escapeHtml(grp.description || grp.name)}">
+                  <div class="agent-quota-group-title">${escapeHtml(grp.name)}</div>
+                  ${rowsHtml}
+                </div>
+              `;
+            })
+            .join("")}</div>`;
+        } else {
+          const fallback =
+            q.data != null ? JSON.stringify(q.data, null, 2) : String(q.raw_text || "No usage data returned.");
+          bodyHtml = `<pre class="agent-quota-pre">${escapeHtml(fallback)}</pre>`;
+        }
+
+        quotaDrawer.innerHTML = `
+          <div class="agent-quota-head">
+            <span title="${escapeHtml(q.description || "")}">Account Quota · <span class="agent-monitor-stat">${escapeHtml(
+              updatedLabel
+            )}</span></span>
+            ${closeBtnHtml}
+          </div>
+          ${bodyHtml}
+        `;
+      }
+
+      const closeBtn = quotaDrawer.querySelector("[data-quota-close]");
+      if (closeBtn) {
+        closeBtn.addEventListener("click", () => {
+          aState.showQuota = false;
+          renderQuotaDrawer();
+        });
+      }
+    }
+
+    /** Fetch account-level quota usage on demand (button click or after a completed turn). */
+    async function fetchQuota(force = true) {
+      if (aState.quotaLoading) return;
+      aState.quotaLoading = true;
+      quotaBtn.disabled = true;
+      quotaBtn.textContent = "↻ Refreshing…";
+      renderQuotaDrawer();
+      try {
+        const resp = await fetch(`/api/agent/usage?refresh=${force ? "true" : "false"}`);
+        if (resp.ok) {
+          aState.quotaData = await resp.json();
+        }
+      } catch (_err) {
+        // Non-fatal: quota inspection is optional.
+      } finally {
+        aState.quotaLoading = false;
+        quotaBtn.disabled = false;
+        quotaBtn.textContent = "↻ Refresh Quota";
+        renderQuotaDrawer();
+      }
+    }
 
     function getProviders() {
       return aState.statusData?.providers || cfg.providers || {
@@ -1458,11 +1836,7 @@
               </span>
             `;
             btn.addEventListener("click", () => {
-              aState.view = "external";
-              aState.selectedId = ext.id;
-              aState.externalItem = ext;
-              drawSidebar();
-              drawMain();
+              openExternalSession(ext);
             });
             sidebar.appendChild(btn);
           });
@@ -1470,7 +1844,37 @@
       }
     }
 
+    /** Build a lightweight fingerprint for an external transcript payload to skip no-op redraws. */
+    function externalDetailSignature(detail) {
+      if (!detail) return "";
+      const evs = Array.isArray(detail.events) ? detail.events : [];
+      const last = evs.length ? evs[evs.length - 1] : null;
+      return [
+        detail.id || "",
+        detail.updated_at || "",
+        detail.status || "",
+        detail.needs_attention ? "1" : "0",
+        detail.total_events ?? evs.length,
+        evs.length,
+        last ? `${last.kind || ""}:${String(last.text || last.name || "").slice(-80)}` : "",
+      ].join("|");
+    }
+
+    /** Render the right-hand agent conversation stream or session launcher form. */
     function drawMain() {
+      const nextKey = `${aState.view}:${aState.selectedId || ""}`;
+      const sameView = main.dataset.renderedKey === nextKey;
+      // Capture scroll state and any in-progress reply text BEFORE clearing main.innerHTML.
+      const prevScrollTop = sameView && streamContainer ? streamContainer.scrollTop : null;
+      const wasNearBottom =
+        !sameView ||
+        !streamContainer ||
+        streamContainer.scrollHeight - streamContainer.scrollTop - streamContainer.clientHeight < 48;
+      const prevReplyInput = sameView ? main.querySelector(".agent-reply-form input") : null;
+      const prevDraft = prevReplyInput ? prevReplyInput.value : "";
+      const hadReplyFocus = Boolean(prevReplyInput && document.activeElement === prevReplyInput);
+
+      main.dataset.renderedKey = nextKey;
       main.innerHTML = "";
       streamContainer = null;
       const providers = getProviders();
@@ -1483,12 +1887,23 @@
 
         const head = document.createElement("div");
         head.className = "agent-detail-head";
+        const sessUsage = formatUsageInline(sess.usage, { detailed: true });
+        const sessMetaParts = [
+          escapeHtml(sess.cwd),
+          `mode: ${escapeHtml(sess.mode)}`,
+          `status: <strong>${escapeHtml(sess.status)}</strong>`,
+        ];
+        if (sessUsage) {
+          sessMetaParts.push(
+            `<span title="${escapeHtml(formatUsageTooltip(sess.usage))}">${escapeHtml(sessUsage)}</span>`
+          );
+        }
         head.innerHTML = `
           <div>
             <div class="agent-detail-title"><span class="agent-provider-tag agent-provider-${escapeHtml(
               sessProvider
             )}">${escapeHtml(sessProvider)}</span> ${escapeHtml(sess.title)}</div>
-            <div class="agent-detail-sub">${escapeHtml(sess.cwd)} · mode: ${escapeHtml(sess.mode)}</div>
+            <div class="agent-detail-sub">${sessMetaParts.join(" · ")}</div>
           </div>
         `;
         const headBtns = document.createElement("div");
@@ -1523,13 +1938,20 @@
         streamContainer = document.createElement("div");
         streamContainer.className = "agent-stream";
         (sess.events || []).forEach((ev) => streamContainer.appendChild(buildAgentEventEl(ev)));
+        if (sess.status === "running") {
+          const lastEv = (sess.events || []).slice().reverse().find((e) => e.kind !== "user" && e.kind !== "system");
+          const activity = lastEv ? summarizeAgentEvent(lastEv) : "Agent is working…";
+          streamContainer.appendChild(
+            buildWorkingBanner(sess.turn_started_at || sess.updated_at, activity)
+          );
+        }
         main.appendChild(streamContainer);
-        streamContainer.scrollTop = streamContainer.scrollHeight;
 
         const replyForm = document.createElement("form");
         replyForm.className = "agent-reply-form";
         const replyInput = document.createElement("input");
         replyInput.className = "todo-input";
+        replyInput.value = prevDraft;
         replyInput.placeholder =
           sess.status === "running"
             ? "Agent is running…"
@@ -1558,39 +1980,112 @@
           }
         });
         main.appendChild(replyForm);
+
+        // Apply scroll AFTER appending replyForm so flex height is finalized and the last line isn't clipped.
+        streamContainer.scrollTop =
+          wasNearBottom || prevScrollTop === null ? streamContainer.scrollHeight : prevScrollTop;
+        if (hadReplyFocus && !replyInput.disabled) {
+          replyInput.focus();
+        }
         return;
       }
 
       if (aState.view === "external" && aState.externalItem) {
-        const ext = aState.externalItem;
+        const ext = aState.externalDetail || aState.externalItem;
+        const displayTitle = aState.externalItem.title || ext.title;
         const extProvider = ext.provider || "agy";
         const canResume = Boolean(providers[extProvider]?.available);
-        const box = document.createElement("div");
-        box.className = "agent-ext-detail";
-        box.innerHTML = `
-          <div class="agent-detail-title"><span class="agent-provider-tag agent-provider-${escapeHtml(
-            extProvider
-          )}">${escapeHtml(extProvider)}</span> ${escapeHtml(ext.title)}</div>
-          <div class="agent-detail-sub">Thread / Conversation ID: <code>${escapeHtml(
-            ext.conversation_id || ext.id
-          )}</code> · Status: <strong>${escapeHtml(ext.status)}</strong></div>
-          ${ext.preview ? `<div class="agent-ext-preview">${escapeHtml(ext.preview)}</div>` : ""}
-        `;
+        const events = Array.isArray(aState.externalDetail?.events) ? aState.externalDetail.events : [];
 
+        const head = document.createElement("div");
+        head.className = "agent-detail-head";
+        const metaParts = [
+          `<code>${escapeHtml((ext.conversation_id || ext.id).slice(0, 12))}</code>`,
+          `Status: <strong>${escapeHtml(ext.needs_attention ? "waiting for input" : ext.status || "idle")}</strong>`,
+        ];
+        if (ext.turn_count) {
+          metaParts.push(`${ext.turn_count} turn${ext.turn_count === 1 ? "" : "s"}`);
+        }
+        if (ext.model) {
+          metaParts.push(escapeHtml(ext.model));
+        }
+        const extUsage = formatUsageInline(ext.usage, { detailed: true });
+        if (extUsage) {
+          metaParts.push(
+            `<span title="${escapeHtml(formatUsageTooltip(ext.usage))}">${escapeHtml(extUsage)}</span>`
+          );
+        }
+        head.innerHTML = `
+          <div>
+            <div class="agent-detail-title"><span class="agent-provider-tag agent-provider-${escapeHtml(
+              extProvider
+            )}">${escapeHtml(extProvider)}</span> ${escapeHtml(displayTitle)}</div>
+            <div class="agent-detail-sub">${metaParts.join(" · ")}</div>
+          </div>
+        `;
+        const headBtns = document.createElement("div");
+        headBtns.className = "agent-toolbar-actions";
+        const refreshExtBtn = document.createElement("button");
+        refreshExtBtn.className = "agent-btn";
+        refreshExtBtn.type = "button";
+        refreshExtBtn.title = "Reload transcript from disk";
+        refreshExtBtn.textContent = "↻ Refresh";
+        refreshExtBtn.addEventListener("click", () => openExternalSession(aState.externalItem));
+        headBtns.appendChild(refreshExtBtn);
+        head.appendChild(headBtns);
+        main.appendChild(head);
+
+        streamContainer = document.createElement("div");
+        streamContainer.className = "agent-stream";
+
+        if (aState.externalLoading && !events.length) {
+          const loadingEl = document.createElement("div");
+          loadingEl.className = "empty-state";
+          loadingEl.textContent = "Loading conversation transcript…";
+          streamContainer.appendChild(loadingEl);
+        } else if (events.length) {
+          if (aState.externalDetail?.truncated) {
+            const note = document.createElement("div");
+            note.className = "agent-ev agent-ev-system";
+            note.textContent = `Showing the latest ${events.length} of ${aState.externalDetail.total_events} transcript events.`;
+            streamContainer.appendChild(note);
+          }
+          events.forEach((ev) => streamContainer.appendChild(buildAgentEventEl(ev)));
+          if (ext.status === "running") {
+            streamContainer.appendChild(
+              buildWorkingBanner(ext.updated_at, ext.preview || "Terminal agent is running…")
+            );
+          }
+        } else if (ext.preview) {
+          const fallback = document.createElement("div");
+          fallback.className = "agent-ext-preview";
+          fallback.textContent = ext.preview;
+          streamContainer.appendChild(fallback);
+        } else {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "No readable transcript events found for this session.";
+          streamContainer.appendChild(empty);
+        }
+
+        main.appendChild(streamContainer);
+
+        let resumeInput = null;
         if (canResume) {
           const form = document.createElement("form");
           form.className = "agent-reply-form";
-          const input = document.createElement("input");
-          input.className = "todo-input";
-          input.placeholder = `Resume this ${extProvider} session with a follow-up prompt…`;
+          resumeInput = document.createElement("input");
+          resumeInput.className = "todo-input";
+          resumeInput.value = prevDraft;
+          resumeInput.placeholder = `Resume this ${extProvider} session with a follow-up prompt…`;
           const btn = document.createElement("button");
           btn.className = "agent-btn agent-btn-primary";
           btn.type = "submit";
           btn.textContent = "Resume & Steer";
-          form.append(input, btn);
+          form.append(resumeInput, btn);
           form.addEventListener("submit", async (e) => {
             e.preventDefault();
-            const prompt = input.value.trim();
+            const prompt = resumeInput.value.trim();
             if (!prompt) return;
             const resp = await fetch("/api/agent/sessions", {
               method: "POST",
@@ -1600,7 +2095,7 @@
                 provider: extProvider,
                 cwd: ext.cwd || aState.cwd || cfg.default_cwd,
                 mode: aState.mode,
-                title: ext.title,
+                title: displayTitle,
                 conversation_id: ext.conversation_id || ext.id,
               }),
             });
@@ -1609,13 +2104,20 @@
               aState.view = "session";
               aState.selectedId = detail.id;
               aState.sessionDetail = detail;
+              aState.externalDetail = null;
               await fetchStatus();
               drawMain();
             }
           });
-          box.appendChild(form);
+          main.appendChild(form);
         }
-        main.appendChild(box);
+
+        // Apply scroll AFTER appending the bottom form so streamContainer's final flex height is known.
+        streamContainer.scrollTop =
+          wasNearBottom || prevScrollTop === null ? streamContainer.scrollHeight : prevScrollTop;
+        if (hadReplyFocus && resumeInput) {
+          resumeInput.focus();
+        }
         return;
       }
 
@@ -1739,16 +2241,74 @@
       main.appendChild(form);
     }
 
+    /** Load full parsed conversation history for an external local terminal session. */
+    async function openExternalSession(ext, { silent = false } = {}) {
+      if (!ext) return;
+      const switching = aState.view !== "external" || aState.selectedId !== ext.id;
+      const prevSig = switching ? "" : externalDetailSignature(aState.externalDetail);
+      aState.view = "external";
+      aState.selectedId = ext.id;
+      aState.externalItem = ext;
+      if (switching) {
+        aState.externalDetail = null;
+      }
+      if (!silent) {
+        aState.externalLoading = true;
+        drawSidebar();
+        drawMain();
+      }
+      let changed = !silent;
+      try {
+        const resp = await fetch(`/api/agent/external/${encodeURIComponent(ext.id)}?max_events=200`);
+        if (resp.ok) {
+          const detail = await resp.json();
+          // Ignore stale responses if the user already clicked another session.
+          if (aState.view === "external" && aState.selectedId === ext.id) {
+            const nextSig = externalDetailSignature(detail);
+            aState.externalDetail = detail;
+            if (nextSig !== prevSig) {
+              changed = true;
+            }
+          }
+        }
+      } finally {
+        aState.externalLoading = false;
+        if (aState.view === "external" && aState.selectedId === ext.id && changed) {
+          drawSidebar();
+          drawMain();
+        }
+      }
+    }
+
+    /** Load full event history for a Dazzle-managed agent session. */
     async function openManagedSession(sessionId) {
       const resp = await fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}`);
       if (!resp.ok) return;
       aState.view = "session";
       aState.selectedId = sessionId;
       aState.sessionDetail = await resp.json();
+      aState.externalDetail = null;
       drawSidebar();
       drawMain();
     }
 
+    /** Open any session requested by clicking a card in the Overview agent monitor. */
+    async function consumePendingSelection() {
+      const pending = state.pendingAgentSelection;
+      if (!pending) return;
+      state.pendingAgentSelection = null;
+      if (pending.origin === "Managed") {
+        await openManagedSession(pending.id);
+        return;
+      }
+      const latestExt =
+        (aState.statusData?.external_sessions || []).find((e) => e.id === pending.id) || pending.item;
+      if (latestExt) {
+        await openExternalSession(latestExt);
+      }
+    }
+
+    /** Fetch provider availability and managed/external session lists from the server. */
     async function fetchStatus() {
       const includeExt = cfg.show_external_sessions !== false;
       const resp = await fetch(`/api/agent/status?include_external=${includeExt}`);
@@ -1757,35 +2317,108 @@
       if (!aState.cwd && aState.statusData.default_cwd) {
         aState.cwd = aState.statusData.default_cwd;
       }
+      // Keep the selected external item's summary metadata (title/status) fresh.
+      if (aState.view === "external" && aState.selectedId) {
+        const refreshed = (aState.statusData.external_sessions || []).find(
+          (e) => e.id === aState.selectedId
+        );
+        if (refreshed) {
+          aState.externalItem = refreshed;
+        }
+      }
       updateStatusPill();
       drawSidebar();
+      await consumePendingSelection();
     }
+
+    // Periodically refresh external session list & open external transcript so terminal progress streams live.
+    const extPollId = setInterval(async () => {
+      await fetchStatus();
+      if (aState.view === "external" && aState.externalItem) {
+        await openExternalSession(aState.externalItem, { silent: true });
+      }
+    }, 6000);
+    state.panelTimers.push(extPollId);
+
+    // Tick the live elapsed timer on any active "Working…" banner every second without redrawing DOM.
+    const elapsedTickId = setInterval(() => {
+      const banner = streamContainer?.querySelector(".agent-working-banner");
+      if (!banner) return;
+      const startMs = Number(banner.dataset.startMs || Date.now());
+      const lastActMs = Number(banner.dataset.lastActivityMs || startMs);
+      const elapsedSec = (Date.now() - startMs) / 1000;
+      const idleSec = (Date.now() - lastActMs) / 1000;
+      const elapsedEl = banner.querySelector(".agent-working-elapsed");
+      if (elapsedEl) {
+        elapsedEl.textContent = formatElapsedSeconds(elapsedSec);
+      }
+      if (idleSec >= 90) {
+        banner.classList.add("is-slow");
+        const txt = banner.querySelector(".agent-working-text");
+        if (txt && !txt.dataset.slowHint) {
+          txt.dataset.slowHint = "1";
+          txt.textContent = `${txt.textContent} (still waiting — click Stop if stuck)`;
+        }
+      }
+    }, 1000);
+    state.panelTimers.push(elapsedTickId);
 
     state.agentHooks[panel.id] = {
       onEvent(sessionId, ev) {
         if (aState.view === "session" && aState.selectedId === sessionId) {
           aState.sessionDetail?.events?.push(ev);
           if (streamContainer) {
-            streamContainer.appendChild(buildAgentEventEl(ev));
-            streamContainer.scrollTop = streamContainer.scrollHeight;
+            const wasNearBottom =
+              streamContainer.scrollHeight - streamContainer.scrollTop - streamContainer.clientHeight < 64;
+            const el = buildAgentEventEl(ev);
+            const banner = streamContainer.querySelector(".agent-working-banner");
+            if (banner) {
+              streamContainer.insertBefore(el, banner);
+              banner.dataset.lastActivityMs = String(Date.now());
+              banner.classList.remove("is-slow");
+              const txt = banner.querySelector(".agent-working-text");
+              const summary = summarizeAgentEvent(ev);
+              if (txt && summary) {
+                delete txt.dataset.slowHint;
+                txt.textContent = summary;
+              }
+            } else {
+              streamContainer.appendChild(el);
+            }
+            if (wasNearBottom) {
+              streamContainer.scrollTop = streamContainer.scrollHeight;
+            }
           }
         }
       },
       async onSessionsUpdated() {
+        const prevManagedStatus = aState.sessionDetail?.status;
         await fetchStatus();
         if (aState.view === "session" && aState.selectedId) {
           const resp = await fetch(`/api/agent/sessions/${encodeURIComponent(aState.selectedId)}`);
           if (resp.ok) {
             aState.sessionDetail = await resp.json();
             drawMain();
+            // Refresh quota bars once automatically right after a managed round completes.
+            if (
+              prevManagedStatus === "running" &&
+              aState.sessionDetail.status !== "running" &&
+              aState.showQuota
+            ) {
+              fetchQuota(true);
+            }
           }
         }
       },
     };
 
     updateStatusPill();
+    renderQuotaDrawer();
     drawSidebar();
     drawMain();
+    if (aState.view === "external" && aState.externalItem && !aState.externalDetail) {
+      openExternalSession(aState.externalItem);
+    }
     fetchStatus();
   }
 

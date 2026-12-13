@@ -340,6 +340,11 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
         """Return installed CLI providers, managed sessions, and local terminal sessions."""
         return await engine.agent_manager.get_status(include_external=include_external)
 
+    @app.get("/api/agent/usage")
+    async def agent_usage(refresh: bool = False) -> dict[str, Any]:
+        """Return cached account-level quota usage from ``agy usage --json``."""
+        return await engine.agent_manager.get_quota_usage(force_refresh=refresh)
+
     @app.get("/api/agent/sessions/{session_id}")
     async def get_agent_session(session_id: str) -> dict[str, Any]:
         """Return full metadata and event stream for one managed agent session."""
@@ -347,6 +352,14 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
         if session is None:
             raise HTTPException(status_code=404, detail=f"Unknown agent session '{session_id}'")
         return session.to_detail()
+
+    @app.get("/api/agent/external/{session_id}")
+    async def get_external_agent_session(session_id: str, max_events: int = 200) -> dict[str, Any]:
+        """Return parsed conversation history and progress detail for a local terminal session."""
+        detail = await engine.agent_manager.get_external_session_detail(session_id, max_events=max_events)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Unknown external agent session '{session_id}'")
+        return detail
 
     @app.post("/api/agent/sessions")
     async def create_agent_session(req: AgentSessionCreateRequest) -> dict[str, Any]:

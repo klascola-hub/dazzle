@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import stat
 import sys
@@ -561,13 +562,39 @@ def test_windows_bom_crlf_drive_letters_and_lock_retry(
 def test_agent_manager_graceful_degradation_streaming_and_transcripts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. NDJSON event extraction sanity checks
+    # 1. NDJSON event extraction sanity checks (including agy's nested `result` object)
     evs, cid, attn = _extract_stream_events(
         json.dumps({"type": "tool_use", "name": "read_file", "input": {"path": "a.py"}, "conversation_id": "conv-1"})
     )
     assert cid == "conv-1"
     assert attn is False
     assert evs[0]["kind"] == "tool_call" and evs[0]["name"] == "read_file"
+
+    res_evs, res_cid, _ = _extract_stream_events(
+        json.dumps(
+            {
+                "type": "result",
+                "result": {
+                    "conversation_id": "conv-nested-99",
+                    "status": "SUCCESS",
+                    "response": "1. Updated **agent.py**\n2. Verified tests",
+                    "num_turns": 4,
+                    "duration_seconds": 12.5,
+                },
+            }
+        )
+    )
+    assert res_cid == "conv-nested-99"
+    assert len(res_evs) == 1
+    assert res_evs[0]["kind"] == "result"
+    assert res_evs[0]["text"] == "1. Updated **agent.py**\n2. Verified tests"
+    assert res_evs[0]["meta"] == {"num_turns": 4, "duration_seconds": 12.5}
+
+    err_evs, _, _ = _extract_stream_events(
+        json.dumps({"type": "result", "result": {"status": "ERROR", "error": "Quota exceeded"}})
+    )
+    assert err_evs[0]["kind"] == "error"
+    assert "Quota exceeded" in err_evs[0]["text"]
 
     # 2. Graceful degradation when neither agy nor codex is installed
     monkeypatch.setattr("dazzle.agent.find_agy_binary", lambda _p=None: None)
@@ -602,7 +629,11 @@ def test_agent_manager_graceful_degradation_streaming_and_transcripts(
     fake_script = tmp_path / "fake_agy_impl.py"
     fake_script.write_text(
         "import json, sys\n"
-        "prompt = sys.argv[-1]\n"
+        "args = sys.argv[1:]\n"
+        "assert '--output-format' in args and 'stream-json' in args, f'missing stream-json: {args}'\n"
+        "print_args = [a for a in args if a.startswith('--print=')]\n"
+        "assert len(print_args) == 1, f'expected --print=<prompt> flag: {args}'\n"
+        "prompt = print_args[0].split('=', 1)[1]\n"
         "print(json.dumps({'type': 'init', 'conversation_id': 'conv-live-42'}), flush=True)\n"
         "print(json.dumps({'type': 'tool_use', 'name': 'run_tests', 'input': {'cmd': 'pytest'}}), flush=True)\n"
         "print(json.dumps({'type': 'tool_result', 'name': 'run_tests', 'output': '9 passed'}), flush=True)\n"
@@ -1355,3 +1386,264 @@ tabs:
         time.sleep(0.1)
         assert fetch_counts["s1"] == 1
         assert fetch_counts["s2"] == 1
+
+
+def test_agy_cli_transcript_parsing_multi_dir_and_external_detail_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multi-dir agy transcript discovery, real JSONL parsing, and /api/agent/external."""
+    cli_brain = tmp_path / "antigravity-cli" / "brain"
+    legacy_brain = tmp_path / "antigravity" / "brain"
+
+    # 1. Recent active CLI session mid-tool-call
+    active_dir = cli_brain / "conv-cli-active" / ".system_generated" / "logs"
+    active_dir.mkdir(parents=True)
+    active_transcript = active_dir / "transcript.jsonl"
+    active_transcript.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "created_at": "2026-12-13T22:46:36Z",
+                        "content": "<USER_REQUEST>\nFix the stock watchlist chart\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nignored\n</ADDITIONAL_METADATA>",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "model": "gemini-4-neon-high",
+                        "created_at": "2026-12-13T22:46:37Z",
+                        "input_tokens": 12000,
+                        "output_tokens": 850,
+                        "cache_read_tokens": 90000,
+                        "thinking": "Inspecting plugin code first.",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": "plugins/example_chart.py"}}],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 2,
+                        "source": "MODEL",
+                        "type": "GENERIC",
+                        "status": "DONE",
+                        "created_at": "2026-12-13T22:46:38Z",
+                        "content": "Created At: 2026-12-13T22:46:38Z\nCompleted At: 2026-12-13T22:46:39Z\nShowing lines 1-20",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 2. Older legacy session with completed reply + trailing GENERIC noise earlier in the log
+    old_dir = legacy_brain / "conv-legacy-old" / ".system_generated" / "logs"
+    old_dir.mkdir(parents=True)
+    old_transcript = old_dir / "transcript.jsonl"
+    old_transcript.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "content": "<USER_REQUEST>\nWhere is the SQLite DB stored?\n</USER_REQUEST>",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "type": "GENERIC",
+                        "status": "DONE",
+                        "content": "Created At: 2026-11-30T03:33:20Z\nCompleted At: 2026-11-30T03:33:24Z\nraw output",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 2,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "model": "gemini-4-neon-medium",
+                        "content": "It is stored in .dazzle/cache.db. Would you like to move it?",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Age the legacy file by 2 days so sorting and stale-status handling are exercised.
+    old_mtime = time.time() - 172800
+    os.utime(old_transcript, (old_mtime, old_mtime))
+
+    async def _no_live_sessions(_self: AgentManager, limit: int = 20) -> list[dict]:
+        """Isolate test from any live local Antigravity ConversationService."""
+        return []
+
+    monkeypatch.setattr(AgentManager, "_fetch_conversation_service_sessions", _no_live_sessions)
+
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text(
+        "tabs:\n  - name: Overview\n    panels:\n      - title: AI Monitor\n        visual: { type: agent_monitor }\n",
+        encoding="utf-8",
+    )
+    app = create_app(cfg_file)
+    app.state.engine.agent_manager._brain_dirs = [cli_brain, legacy_brain]
+    app.state.engine.agent_manager._codex_sessions_dir = tmp_path / "no_codex"
+
+    with TestClient(app) as client:
+        st = client.get("/api/agent/status?include_external=true").json()
+        ext = st["external_sessions"]
+        assert [s["id"] for s in ext] == ["conv-cli-active", "conv-legacy-old"]
+
+        # Active CLI session: clean title, running status, tool progress preview (no Created At noise).
+        s0 = ext[0]
+        assert s0["title"] == "Fix the stock watchlist chart"
+        assert s0["status"] == "running"
+        assert s0["turn_count"] == 1
+        assert s0["model"] == "gemini-4-neon-high"
+        assert s0["preview"] == "Running tool: read_file"
+        assert s0["usage"] == {
+            "input_tokens": 12000,
+            "output_tokens": 850,
+            "cache_read_tokens": 90000,
+            "total_tokens": 12850,
+        }
+
+        # Legacy session: clean title, waiting_input from trailing '?', assistant reply preview.
+        s1 = ext[1]
+        assert s1["title"] == "Where is the SQLite DB stored?"
+        assert s1["status"] == "waiting_input"
+        assert s1["needs_attention"] is True
+        assert "cache.db" in s1["preview"]
+        assert "Created At:" not in s1["preview"]
+
+        # External detail API returns full normalized events and strips Created At headers.
+        det = client.get("/api/agent/external/conv-cli-active").json()
+        assert det["id"] == "conv-cli-active"
+        assert [e["kind"] for e in det["events"]] == ["user", "thought", "tool_call", "tool_result"]
+        assert det["events"][0]["text"] == "Fix the stock watchlist chart"
+        assert det["events"][2]["name"] == "read_file"
+        assert det["events"][3]["text"] == "Showing lines 1-20"
+        assert det["truncated"] is False
+
+        # max_events caps response cleanly and sets truncated=True.
+        det_cap = client.get("/api/agent/external/conv-cli-active?max_events=2").json()
+        assert len(det_cap["events"]) == 2
+        assert det_cap["total_events"] == 4
+        assert det_cap["truncated"] is True
+
+        # Unknown or unsafe session IDs return 404.
+        assert client.get("/api/agent/external/does-not-exist").status_code == 404
+        assert client.get("/api/agent/external/..secret").status_code == 404
+
+
+def test_agent_quota_usage_endpoint_and_midturn_transcript_tail(tmp_path: Path) -> None:
+    """Verify `/api/agent/usage` quota endpoint and mid-turn `transcript.jsonl` streaming."""
+    brain_dir = tmp_path / "brain"
+    conv_id = "conv-tail-live"
+    log_dir = brain_dir / conv_id / ".system_generated" / "logs"
+    log_dir.mkdir(parents=True)
+    transcript = log_dir / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    # Fake agy CLI supporting both `usage --json` and `--output-format stream-json --print=...`
+    # where intermediate tool calls are written to transcript.jsonl before stdout emits `result`.
+    fake_script = tmp_path / "fake_agy_usage.py"
+    fake_script.write_text(
+        "import json, pathlib, sys, time\n"
+        "args = sys.argv[1:]\n"
+        "if args and args[0] == 'usage':\n"
+        "    print(json.dumps({'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {\n"
+        "        'description': 'Shared model limits',\n"
+        "        'groups': [\n"
+        "            {'name': 'Gemini Models', 'description': 'Gemini 4 family', 'buckets': [\n"
+        "                {'id': 'gemini-weekly', 'name': 'Weekly Limit Remaining', 'window': 'weekly',\n"
+        "                 'remaining_fraction': 0.8197, 'reset_time': '2026-12-15T03:43:12Z'},\n"
+        "                {'id': 'gemini-5h', 'name': 'Five Hour Limit Remaining', 'window': '5h',\n"
+        "                 'remaining_fraction': 0.7085, 'reset_time': '2026-12-14T03:16:30Z'},\n"
+        "            ]},\n"
+        "            {'name': 'Claude and GPT models', 'buckets': [\n"
+        "                {'id': '3p-weekly', 'name': 'Weekly Limit Remaining', 'window': 'weekly', 'remaining_fraction': 1},\n"
+        "            ]},\n"
+        "        ],\n"
+        "    }}}))\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({'type': 'init', 'conversation_id': 'conv-tail-live'}), flush=True)\n"
+        f"tp = pathlib.Path({str(transcript)!r})\n"
+        "tp.write_text(json.dumps({'type': 'PLANNER_RESPONSE', 'model': 'gemini-4-neon-high', "
+        "'input_tokens': 500, 'output_tokens': 120, "
+        "'tool_calls': [{'name': 'read_file', 'args': {'Path': 'README.md'}}]}) + '\\n', encoding='utf-8')\n"
+        "time.sleep(1.6)\n"
+        "print(json.dumps({'type': 'result', 'result': {'conversation_id': 'conv-tail-live', "
+        "'status': 'SUCCESS', 'response': 'All done!', 'num_turns': 1, "
+        "'usage': {'input_tokens': 500, 'output_tokens': 120, 'total_tokens': 620}}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        fake_agy = tmp_path / "fake_agy_usage.bat"
+        fake_agy.write_text(f'@echo off\r\n"{sys.executable}" "{fake_script}" %*\r\n', encoding="utf-8")
+    else:
+        fake_agy = tmp_path / "fake_agy_usage"
+        fake_agy.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_script}" "$@"\n', encoding="utf-8")
+        fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text(
+        "tabs:\n  - name: Agent\n    panels:\n      - title: Agent\n        visual: { type: agent }\n",
+        encoding="utf-8",
+    )
+    app = create_app(cfg_file)
+    app.state.engine.agent_manager._explicit_binaries["agy"] = str(fake_agy)
+    app.state.engine.agent_manager._brain_dirs = [brain_dir]
+
+    with TestClient(app) as client:
+        # 1. Account quota endpoint parses `command.data.groups` into clean bar-chart buckets.
+        q = client.get("/api/agent/usage?refresh=true").json()
+        assert q["available"] is True
+        assert q["description"] == "Shared model limits"
+        assert len(q["groups"]) == 2
+        assert q["groups"][0]["name"] == "Gemini Models"
+        assert q["groups"][0]["buckets"][0]["label"] == "Weekly"
+        assert q["groups"][0]["buckets"][0]["remaining_pct"] == 82.0
+        assert q["groups"][0]["buckets"][1]["label"] == "5-Hour"
+        assert q["groups"][0]["buckets"][1]["remaining_pct"] == 70.9
+        assert q["groups"][1]["buckets"][0]["remaining_pct"] == 100.0
+
+    # 2. Managed turn streams mid-turn transcript tool_call BEFORE final stdout result arrives.
+    seen_events: list[dict] = []
+
+    async def _broadcast(ev: dict) -> None:
+        if ev.get("type") == "agent_event":
+            seen_events.append(ev["event"])
+
+    async def _run() -> None:
+        mgr = AgentManager(
+            tmp_path,
+            _broadcast,
+            agy_binary=str(fake_agy),
+            brain_dir=brain_dir,
+            codex_sessions_dir=tmp_path / "no_codex",
+        )
+        sess = await mgr.start_session(prompt="Check README", cwd=str(tmp_path))
+        assert sess._task is not None
+        await sess._task
+        kinds = [e["kind"] for e in seen_events]
+        assert "tool_call" in kinds
+        assert "result" in kinds
+        assert kinds.index("tool_call") < kinds.index("result")
+        assert sess.usage["total_tokens"] == 620
+        assert sess.turn_started_at is None
+
+    asyncio.run(_run())

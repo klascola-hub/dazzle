@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -20,6 +22,18 @@ from dazzle.models import utc_now_iso
 BroadcastFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 SUPPORTED_PROVIDERS = ("agy", "codex")
+
+# Treat a transcript whose last step looks in-flight (e.g. USER_INPUT or tool call)
+# as actively "running" only if the file was written recently, so abandoned sessions
+# from days ago don't stay permanently marked as running.
+ACTIVE_TRANSCRIPT_WINDOW_SECONDS = 300.0
+
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_TRAILING_META_RE = re.compile(
+    r"\s*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*",
+    re.DOTALL,
+)
+_GENERIC_TIMESTAMP_LINE_RE = re.compile(r"^(?:Created At|Completed At):\s+\S+\s*$")
 
 
 def find_agy_binary(explicit_path: str | None = None) -> str | None:
@@ -98,6 +112,8 @@ class AgentSession:
     error: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
+    turn_started_at: str | None = None
+    usage: dict[str, int] = field(default_factory=dict)
     events: list[dict[str, Any]] = field(default_factory=list)
     _process: asyncio.subprocess.Process | None = field(default=None, repr=False)
     _task: asyncio.Task[Any] | None = field(default=None, repr=False)
@@ -135,6 +151,8 @@ class AgentSession:
             "error": self.error,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "turn_started_at": self.turn_started_at,
+            "usage": dict(self.usage),
             "event_count": len(self.events),
             "last_event_kind": last_kind,
             "last_event_text": last_text,
@@ -319,12 +337,40 @@ def _extract_stream_events(raw_line: str) -> tuple[list[dict[str, Any]], str | N
         return events, conv_id, attention
 
     if ev_type == "result":
+        raw_res = obj.get("result")
         is_error = bool(obj.get("is_error"))
-        text = obj.get("result") or obj.get("text") or obj.get("error") or ""
+        meta: dict[str, Any] = {}
+        if isinstance(raw_res, dict):
+            # `agy --output-format stream-json` wraps the final reply inside a nested `result` dict.
+            if not conv_id:
+                conv_id = raw_res.get("conversation_id") or raw_res.get("conversationId")
+            res_status = str(raw_res.get("status") or "").upper()
+            if res_status in {"ERROR", "FAILED"}:
+                is_error = True
+            text = (
+                raw_res.get("response")
+                or raw_res.get("text")
+                or raw_res.get("output")
+                or raw_res.get("error")
+                or raw_res.get("message")
+                or ""
+            )
+            if raw_res.get("num_turns") is not None:
+                meta["num_turns"] = raw_res["num_turns"]
+            if raw_res.get("duration_seconds") is not None:
+                meta["duration_seconds"] = raw_res["duration_seconds"]
+            if isinstance(raw_res.get("usage"), dict):
+                meta["usage"] = _normalize_usage_dict(raw_res["usage"])
+        else:
+            text = raw_res or obj.get("response") or obj.get("text") or obj.get("error") or ""
+
         if is_error:
             events.append({"kind": "error", "text": str(text or "Agent turn failed"), "ts": ts})
         elif text:
-            events.append({"kind": "result", "text": str(text), "ts": ts})
+            ev: dict[str, Any] = {"kind": "result", "text": str(text), "ts": ts}
+            if meta:
+                ev["meta"] = meta
+            events.append(ev)
         return events, conv_id, False
 
     if ev_type == "error":
@@ -354,6 +400,7 @@ class AgentManager:
         agy_binary: str | None = None,
         codex_binary: str | None = None,
         brain_dir: Path | None = None,
+        brain_dirs: list[Path] | None = None,
         codex_sessions_dir: Path | None = None,
     ) -> None:
         """Initialize the agent manager with optional binary and transcript-dir overrides."""
@@ -363,9 +410,22 @@ class AgentManager:
             "agy": agy_binary,
             "codex": codex_binary,
         }
-        self._brain_dir = brain_dir or (Path.home() / ".gemini" / "antigravity" / "brain")
+        if brain_dirs is not None:
+            self._brain_dirs = list(brain_dirs)
+        elif brain_dir is not None:
+            self._brain_dirs = [brain_dir]
+        else:
+            # Antigravity CLI writes to ~/.gemini/antigravity-cli/brain while older
+            # standalone/IDE builds use ~/.gemini/antigravity/brain; scan both.
+            home = Path.home()
+            self._brain_dirs = [
+                home / ".gemini" / "antigravity-cli" / "brain",
+                home / ".gemini" / "antigravity" / "brain",
+            ]
+        self._brain_dir = self._brain_dirs[0]
         self._codex_sessions_dir = codex_sessions_dir or (Path.home() / ".codex" / "sessions")
         self._sessions: dict[str, AgentSession] = {}
+        self._quota_cache: tuple[float, dict[str, Any]] | None = None
 
     def provider_binary(self, provider: str) -> str | None:
         """Resolve the executable path for ``agy`` or ``codex``, or ``None`` if absent."""
@@ -504,7 +564,9 @@ class AgentManager:
         session.status = "running"
         session.needs_attention = False
         session.error = None
-        session.updated_at = utc_now_iso()
+        now_iso = utc_now_iso()
+        session.turn_started_at = now_iso
+        session.updated_at = now_iso
 
         await self._broadcast({"type": "agent_event", "session_id": session.id, "event": user_event})
         await self._broadcast({"type": "agent_sessions_updated"})
@@ -576,15 +638,27 @@ class AgentManager:
             return cmd
 
         # Default: Antigravity (`agy`) non-interactive NDJSON streaming mode.
-        cmd = [binary, "--print", "--output-format", "stream-json"]
+        # Attach the prompt directly to `--print=<prompt>` so agy never mistakes
+        # another flag (like `--output-format`) or a leading `-` in the prompt as a flag.
+        cmd = [binary, "--output-format", "stream-json"]
         if session.mode in {"plan", "accept-edits", "auto"}:
             cmd.extend(["--mode", session.mode])
         if session.model:
             cmd.extend(["--model", session.model])
         if session.conversation_id:
             cmd.extend(["--conversation", session.conversation_id])
-        cmd.append(prompt)
+        cmd.append(f"--print={prompt}")
         return cmd
+
+    def _find_agy_transcript_path(self, conv_id: str | None) -> Path | None:
+        """Locate the ``transcript.jsonl`` file for an Antigravity conversation ID, if present."""
+        if not conv_id:
+            return None
+        for brain_root in self._brain_dirs:
+            candidate = brain_root / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+            if candidate.is_file():
+                return candidate
+        return None
 
     async def _run_turn(self, session: AgentSession, prompt: str) -> None:
         """Spawn the provider CLI subprocess, stream NDJSON events, and update final status."""
@@ -593,7 +667,21 @@ class AgentManager:
         if sys.platform == "win32" and cmd[0].lower().endswith((".cmd", ".bat")):
             cmd = ["cmd.exe", "/c", *cmd]
 
+        # Record how many transcript lines already existed before this turn so live tailing
+        # only broadcasts newly written steps for resumed agy conversations.
+        baseline_lines = 0
+        if session.provider == "agy" and session.conversation_id:
+            existing_path = self._find_agy_transcript_path(session.conversation_id)
+            if existing_path is not None:
+                try:
+                    baseline_lines = len(
+                        existing_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+                    )
+                except OSError:
+                    baseline_lines = 0
+
         saw_result_event = False
+        tail_task: asyncio.Task[Any] | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -602,6 +690,64 @@ class AgentManager:
                 stderr=asyncio.subprocess.PIPE,
             )
             session._process = proc
+
+            async def _tail_agy_transcript() -> None:
+                """Poll ``transcript.jsonl`` mid-turn so agy tool calls and reasoning stream live.
+
+                ``agy --output-format stream-json`` emits ``init`` up front and waits until the
+                final ``result`` line on stdout, while writing step-by-step tool calls, thoughts,
+                and errors directly to ``transcript.jsonl`` as they happen.
+                """
+                seen_lines = baseline_lines
+                transcript_path: Path | None = None
+                while True:
+                    await asyncio.sleep(1.25)
+                    if not session.conversation_id:
+                        continue
+                    if transcript_path is None:
+                        transcript_path = self._find_agy_transcript_path(session.conversation_id)
+                        if transcript_path is None:
+                            continue
+                    try:
+                        lines = await asyncio.to_thread(
+                            lambda p=transcript_path: p.read_text(
+                                encoding="utf-8-sig", errors="replace"
+                            ).splitlines()
+                        )
+                    except OSError:
+                        continue
+                    if len(lines) <= seen_lines:
+                        continue
+                    new_lines = lines[seen_lines:]
+                    seen_lines = len(lines)
+                    broadcast_summary = False
+                    for raw in new_lines:
+                        if not raw.strip():
+                            continue
+                        try:
+                            entry = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(entry, dict):
+                            continue
+                        etype = str(entry.get("type") or "").upper()
+                        if etype in {"USER_INPUT", "SYSTEM_MESSAGE"}:
+                            continue
+                        if etype == "PLANNER_RESPONSE":
+                            _accumulate_transcript_usage(session.usage, entry)
+                        parsed = _parse_agy_transcript_entry(entry)
+                        for ev in parsed:
+                            if ev["kind"] == "user":
+                                continue
+                            session.events.append(ev)
+                            session.updated_at = utc_now_iso()
+                            await self._broadcast(
+                                {"type": "agent_event", "session_id": session.id, "event": ev}
+                            )
+                            if ev["kind"] in {"tool_call", "error", "assistant"}:
+                                broadcast_summary = True
+                    if broadcast_summary:
+                        await self._broadcast({"type": "agent_sessions_updated"})
 
             async def _read_stdout() -> None:
                 """Parse NDJSON lines from stdout incrementally and broadcast live events."""
@@ -620,6 +766,9 @@ class AgentManager:
                     for ev in parsed_events:
                         if ev["kind"] == "result":
                             saw_result_event = True
+                            meta = ev.get("meta")
+                            if isinstance(meta, dict) and isinstance(meta.get("usage"), dict):
+                                session.usage = dict(meta["usage"])
                             # Avoid duplicating the final summary when it identically repeats
                             # the last streamed assistant message.
                             last_assistant = next(
@@ -645,7 +794,17 @@ class AgentManager:
                         break
                     stderr_chunks.append(raw.decode("utf-8", errors="replace"))
 
+            if session.provider == "agy":
+                tail_task = asyncio.create_task(_tail_agy_transcript())
+
             await asyncio.gather(_read_stdout(), _read_stderr())
+            if tail_task is not None:
+                tail_task.cancel()
+                try:
+                    await tail_task
+                except asyncio.CancelledError:
+                    pass
+                tail_task = None
             rc = await proc.wait()
 
             if rc != 0:
@@ -691,9 +850,72 @@ class AgentManager:
             session.events.append(ev)
             await self._broadcast({"type": "agent_event", "session_id": session.id, "event": ev})
         finally:
+            if tail_task is not None and not tail_task.done():
+                tail_task.cancel()
+                try:
+                    await tail_task
+                except asyncio.CancelledError:
+                    pass
             session._process = None
+            session.turn_started_at = None
             session.updated_at = utc_now_iso()
             await self._broadcast({"type": "agent_sessions_updated"})
+
+    async def get_quota_usage(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Run ``agy usage --json`` (cached for 120s) to inspect account-level quota usage."""
+        now = time.time()
+        if not force_refresh and self._quota_cache is not None:
+            cached_ts, cached_payload = self._quota_cache
+            if (now - cached_ts) < 120.0:
+                return cached_payload
+
+        binary = self.provider_binary("agy")
+        if not binary:
+            return {"available": False, "error": "Antigravity (`agy`) CLI is not installed."}
+
+        cmd = [binary, "usage", "--json"]
+        if sys.platform == "win32" and cmd[0].lower().endswith((".cmd", ".bat")):
+            cmd = ["cmd.exe", "/c", *cmd]
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(self.base_dir),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=12.0)
+        except asyncio.TimeoutError:
+            return {"available": False, "error": "`agy usage --json` timed out."}
+        except OSError as exc:
+            return {"available": False, "error": str(exc)}
+
+        stdout_text = stdout_b.decode("utf-8", errors="replace").strip()
+        stderr_text = stderr_b.decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            return {
+                "available": False,
+                "error": stderr_text or stdout_text or f"`agy usage` exited with status {proc.returncode}",
+            }
+
+        parsed: Any = None
+        if stdout_text:
+            try:
+                parsed = json.loads(stdout_text)
+            except json.JSONDecodeError:
+                parsed = None
+
+        groups, description = _parse_quota_groups(parsed)
+        payload: dict[str, Any] = {
+            "available": True,
+            "fetched_at": utc_now_iso(),
+            "description": description,
+            "groups": groups,
+            "data": parsed,
+            "raw_text": stdout_text if parsed is None else None,
+        }
+        self._quota_cache = (now, payload)
+        return payload
 
     # --- Existing / External Session Discovery -------------------------------------
 
@@ -747,83 +969,45 @@ class AgentManager:
             )
         return results
 
-    def _scan_local_transcripts(self, limit: int = 20) -> list[dict[str, Any]]:
-        """Inspect local Antigravity brain transcripts for existing terminal/IDE sessions."""
-        if not self._brain_dir.exists() or not self._brain_dir.is_dir():
-            return []
-
-        candidates: list[tuple[float, Path, str]] = []
-        for conv_dir in self._brain_dir.iterdir():
-            if not conv_dir.is_dir():
+    def _discover_agy_transcript_files(self) -> list[tuple[float, Path, str]]:
+        """Find Antigravity ``transcript.jsonl`` files across all configured brain directories."""
+        by_conv_id: dict[str, tuple[float, Path, str]] = {}
+        for brain_root in self._brain_dirs:
+            if not brain_root.exists() or not brain_root.is_dir():
                 continue
-            transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
-            if transcript.is_file():
-                try:
-                    mtime = transcript.stat().st_mtime
-                    candidates.append((mtime, transcript, conv_dir.name))
-                except OSError:
-                    continue
-
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        sessions: list[dict[str, Any]] = []
-
-        for mtime, transcript_path, conv_id in candidates[:limit]:
-            title = f"Session {conv_id[:8]}"
-            needs_attention = False
-            status = "idle"
-            last_preview = ""
-
             try:
-                lines = transcript_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-                for raw in lines[:25]:
-                    try:
-                        entry = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    role = str(entry.get("role") or entry.get("type") or "").lower()
-                    text = _extract_transcript_text(entry)
-                    if role in {"user", "human"} and text:
-                        title = text.splitlines()[0].strip()[:72]
-                        break
-
-                for raw in reversed(lines[-10:]):
-                    try:
-                        entry = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    text = _extract_transcript_text(entry)
-                    role = str(entry.get("role") or entry.get("type") or "").lower()
-                    if text:
-                        last_preview = text.strip()[:140]
-                    if entry.get("waiting_for_input") or entry.get("requires_approval"):
-                        needs_attention = True
-                        status = "waiting_input"
-                        break
-                    if role in {"assistant", "model"} and text:
-                        if text.strip().endswith("?"):
-                            needs_attention = True
-                            status = "waiting_input"
-                        break
-                    if role in {"user", "human"}:
-                        status = "running"
-                        break
+                entries = list(brain_root.iterdir())
             except OSError:
                 continue
+            for conv_dir in entries:
+                if not conv_dir.is_dir():
+                    continue
+                transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+                if not transcript.is_file():
+                    continue
+                try:
+                    mtime = transcript.stat().st_mtime
+                except OSError:
+                    continue
+                conv_id = conv_dir.name
+                prev = by_conv_id.get(conv_id)
+                if prev is None or mtime > prev[0]:
+                    by_conv_id[conv_id] = (mtime, transcript, conv_id)
 
-            updated_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
-            sessions.append(
-                {
-                    "id": conv_id,
-                    "provider": "agy",
-                    "conversation_id": conv_id,
-                    "title": title,
-                    "status": status,
-                    "needs_attention": needs_attention,
-                    "preview": last_preview,
-                    "updated_at": updated_iso,
-                    "source": "transcript",
-                }
-            )
+        candidates = list(by_conv_id.values())
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates
+
+    def _scan_local_transcripts(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Inspect local Antigravity brain transcripts for existing terminal/IDE sessions."""
+        candidates = self._discover_agy_transcript_files()
+        sessions: list[dict[str, Any]] = []
+        now_ts = time.time()
+
+        for mtime, transcript_path, conv_id in candidates[:limit]:
+            summary = _summarize_agy_transcript(transcript_path, conv_id, mtime, now_ts=now_ts)
+            if summary is not None:
+                sessions.append(summary)
         return sessions
 
     def _scan_codex_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -843,69 +1027,73 @@ class AgentManager:
         sessions: list[dict[str, Any]] = []
 
         for mtime, log_path in candidates[:limit]:
-            thread_id = log_path.stem
-            title = f"Codex {thread_id[:8]}"
-            cwd = ""
-            needs_attention = False
-            status = "idle"
-            last_preview = ""
-
-            try:
-                lines = log_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-                for raw in lines[:40]:
-                    try:
-                        entry = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    etype = str(entry.get("type") or "").lower()
-                    payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
-                    if etype == "session_meta":
-                        if payload.get("id"):
-                            thread_id = str(payload["id"])
-                        if payload.get("cwd"):
-                            cwd = str(payload["cwd"])
-                    elif etype == "thread.started" and entry.get("thread_id"):
-                        thread_id = str(entry["thread_id"])
-                    else:
-                        role = str(payload.get("role") or "").lower()
-                        text = _extract_transcript_text(payload)
-                        if role == "user" and text and title.startswith("Codex "):
-                            title = text.splitlines()[0].strip()[:72]
-
-                for raw in reversed(lines[-15:]):
-                    try:
-                        entry = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
-                    role = str(payload.get("role") or "").lower()
-                    text = _extract_transcript_text(payload)
-                    if text:
-                        last_preview = text.strip()[:140]
-                    if role == "assistant" and text:
-                        if text.strip().endswith("?"):
-                            needs_attention = True
-                            status = "waiting_input"
-                        break
-            except OSError:
-                continue
-
-            updated_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
-            sessions.append(
-                {
-                    "id": f"codex:{thread_id}",
-                    "provider": "codex",
-                    "conversation_id": thread_id,
-                    "cwd": cwd,
-                    "title": title,
-                    "status": status,
-                    "needs_attention": needs_attention,
-                    "preview": last_preview,
-                    "updated_at": updated_iso,
-                    "source": "codex_session",
-                }
-            )
+            summary = _summarize_codex_transcript(log_path, mtime)
+            if summary is not None:
+                sessions.append(summary)
         return sessions
+
+    def _get_external_session_detail_sync(
+        self,
+        session_id: str,
+        max_events: int = 200,
+    ) -> dict[str, Any] | None:
+        """Load metadata and normalized conversation events for one local external session."""
+        if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
+            return None
+
+        cap = max(1, min(int(max_events), 1000))
+        now_ts = time.time()
+
+        if session_id.startswith("codex:"):
+            target_tid = session_id.split(":", 1)[1]
+            if not self._codex_sessions_dir.exists() or not self._codex_sessions_dir.is_dir():
+                return None
+            for path in self._codex_sessions_dir.rglob("*.jsonl"):
+                if not path.is_file():
+                    continue
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                summary = _summarize_codex_transcript(path, mtime)
+                if summary is None:
+                    continue
+                if summary["conversation_id"] == target_tid or path.stem == target_tid:
+                    events = _load_codex_transcript_events(path)
+                    total = len(events)
+                    truncated = total > cap
+                    return {
+                        **summary,
+                        "events": events[-cap:] if truncated else events,
+                        "total_events": total,
+                        "truncated": truncated,
+                    }
+            return None
+
+        for mtime, transcript_path, conv_id in self._discover_agy_transcript_files():
+            if conv_id != session_id:
+                continue
+            summary = _summarize_agy_transcript(transcript_path, conv_id, mtime, now_ts=now_ts)
+            if summary is None:
+                return None
+            events = _load_agy_transcript_events(transcript_path)
+            total = len(events)
+            truncated = total > cap
+            return {
+                **summary,
+                "events": events[-cap:] if truncated else events,
+                "total_events": total,
+                "truncated": truncated,
+            }
+        return None
+
+    async def get_external_session_detail(
+        self,
+        session_id: str,
+        max_events: int = 200,
+    ) -> dict[str, Any] | None:
+        """Asynchronously read full conversation history for a discovered external session."""
+        return await asyncio.to_thread(self._get_external_session_detail_sync, session_id, max_events)
 
     async def list_external_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
         """Combine Antigravity ConversationService/transcripts with local Codex CLI sessions."""
@@ -956,6 +1144,505 @@ class AgentManager:
             "external_sessions": external,
             "attention_count": attention_count,
         }
+
+
+def _clean_user_request_text(text: str) -> str:
+    """Strip Antigravity ``<USER_REQUEST>`` and metadata wrapper tags from user prompts."""
+    stripped = text.strip()
+    match = _USER_REQUEST_RE.search(stripped)
+    if match:
+        return match.group(1).strip()
+    return _TRAILING_META_RE.sub("", stripped).strip()
+
+
+def _clean_generic_tool_output(text: str) -> str:
+    """Remove repetitive ``Created At:`` / ``Completed At:`` header lines from tool outputs."""
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines) and (
+        not lines[idx].strip() or _GENERIC_TIMESTAMP_LINE_RE.match(lines[idx].strip())
+    ):
+        idx += 1
+    cleaned = "\n".join(lines[idx:]).strip()
+    return cleaned or text.strip()
+
+
+def _compact_snippet(text: str, max_len: int = 160) -> str:
+    """Collapse multi-line text into a single-line preview snippet capped at ``max_len``."""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 1].rstrip() + "…"
+
+
+def _format_tool_call_summary(tool_calls: list[Any], *, active: bool = False) -> str:
+    """Build a concise progress summary string from Antigravity ``tool_calls`` metadata."""
+    names: list[str] = []
+    for tc in tool_calls:
+        if isinstance(tc, dict) and tc.get("name"):
+            names.append(str(tc["name"]))
+    if not names:
+        return ""
+    verb = "Running" if active else "Called"
+    if len(names) == 1:
+        return f"{verb} tool: {names[0]}"
+    return f"{verb} tools: {', '.join(names[:3])}" + ("…" if len(names) > 3 else "")
+
+
+def _parse_agy_transcript_entry(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert one Antigravity ``transcript.jsonl`` record into normalized Dazzle events.
+
+    Supports both native Antigravity CLI/IDE records (``USER_INPUT``,
+    ``PLANNER_RESPONSE``, ``GENERIC``, ``SYSTEM_MESSAGE``) and generic chat-style
+    transcript entries (``role: user | assistant``).
+    """
+    ts = str(entry.get("created_at") or entry.get("ts") or "")
+    etype = str(entry.get("type") or "").upper()
+    role = str(entry.get("role") or "").lower()
+    status = str(entry.get("status") or "").upper()
+    events: list[dict[str, Any]] = []
+
+    if etype == "USER_INPUT" or role in {"user", "human"}:
+        raw_text = _extract_transcript_text(entry)
+        clean = _clean_user_request_text(raw_text)
+        if clean:
+            events.append({"kind": "user", "text": clean, "ts": ts})
+        return events
+
+    if etype == "PLANNER_RESPONSE" or role in {"assistant", "model"}:
+        thinking = entry.get("thinking")
+        if isinstance(thinking, str) and thinking.strip():
+            events.append({"kind": "thought", "text": thinking.strip(), "ts": ts})
+
+        tool_calls = entry.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                name = str(tc.get("name") or "tool")
+                events.append(
+                    {
+                        "kind": "tool_call",
+                        "name": name,
+                        "args": tc.get("args") or tc.get("input"),
+                        "ts": ts,
+                    }
+                )
+
+        text = _extract_transcript_text(entry)
+        if text:
+            events.append({"kind": "assistant", "text": text, "ts": ts})
+        return events
+
+    if etype == "GENERIC":
+        raw_text = _extract_transcript_text(entry)
+        cleaned = _clean_generic_tool_output(raw_text)
+        if not cleaned:
+            return events
+        if status == "ERROR":
+            events.append({"kind": "error", "text": cleaned[:2000], "ts": ts})
+        else:
+            events.append({"kind": "tool_result", "name": "tool", "text": cleaned[:2000], "ts": ts})
+        return events
+
+    if etype == "SYSTEM_MESSAGE":
+        raw_text = _extract_transcript_text(entry)
+        if raw_text:
+            events.append({"kind": "system", "text": _compact_snippet(raw_text, 240), "ts": ts})
+        return events
+
+    fallback = _extract_transcript_text(entry)
+    if fallback:
+        events.append({"kind": "assistant", "text": fallback, "ts": ts})
+    return events
+
+
+def _load_agy_transcript_events(transcript_path: Path) -> list[dict[str, Any]]:
+    """Read and normalize all conversation events from an Antigravity ``transcript.jsonl`` file."""
+    events: list[dict[str, Any]] = []
+    try:
+        lines = transcript_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return events
+
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict):
+            events.extend(_parse_agy_transcript_entry(entry))
+    return events
+
+
+def _summarize_agy_transcript(
+    transcript_path: Path,
+    conv_id: str,
+    mtime: float,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Build compact monitor metadata (title, live status, preview, turn count) for an agy transcript."""
+    try:
+        lines = transcript_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    entries: list[dict[str, Any]] = []
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            entries.append(obj)
+
+    title = f"Session {conv_id[:8]}"
+    model: str | None = None
+    turn_count = 0
+    usage: dict[str, int] = {}
+
+    for entry in entries:
+        etype = str(entry.get("type") or "").upper()
+        role = str(entry.get("role") or "").lower()
+        if etype == "USER_INPUT" or role in {"user", "human"}:
+            turn_count += 1
+            if title.startswith("Session "):
+                clean = _clean_user_request_text(_extract_transcript_text(entry))
+                if clean:
+                    title = _compact_snippet(clean.splitlines()[0], 72)
+        elif etype == "PLANNER_RESPONSE":
+            if entry.get("model"):
+                model = str(entry["model"])
+            _accumulate_transcript_usage(usage, entry)
+
+    now = time.time() if now_ts is None else now_ts
+    is_recent = (now - mtime) <= ACTIVE_TRANSCRIPT_WINDOW_SECONDS
+
+    needs_attention = False
+    status = "idle"
+    last_preview = ""
+
+    # Determine status from the final meaningful (non-SYSTEM_MESSAGE) step.
+    last_meaningful: dict[str, Any] | None = None
+    for entry in reversed(entries):
+        if str(entry.get("type") or "").upper() != "SYSTEM_MESSAGE":
+            last_meaningful = entry
+            break
+
+    if last_meaningful is not None:
+        lm_type = str(last_meaningful.get("type") or "").upper()
+        lm_role = str(last_meaningful.get("role") or "").lower()
+        lm_status = str(last_meaningful.get("status") or "").upper()
+        lm_text = _extract_transcript_text(last_meaningful)
+        lm_tools = last_meaningful.get("tool_calls")
+
+        if last_meaningful.get("waiting_for_input") or last_meaningful.get("requires_approval"):
+            needs_attention = True
+            status = "waiting_input"
+        elif lm_status == "RUNNING" and is_recent:
+            status = "running"
+        elif lm_status == "ERROR":
+            status = "error"
+        elif lm_type == "USER_INPUT" or lm_role in {"user", "human"}:
+            status = "running" if is_recent else "idle"
+        elif lm_type == "PLANNER_RESPONSE" or lm_role in {"assistant", "model"}:
+            if isinstance(lm_tools, list) and lm_tools and not lm_text:
+                status = "running" if is_recent else "idle"
+            elif lm_text and lm_text.strip().endswith("?"):
+                needs_attention = True
+                status = "waiting_input"
+        elif lm_type == "GENERIC":
+            # A tool just returned; if written recently, the model is likely generating the next step.
+            status = "running" if is_recent else "idle"
+
+    # Extract a human-useful progress preview (preferring assistant replies or tool calls over
+    # raw GENERIC tool stdout timestamps).
+    for entry in reversed(entries[-25:]):
+        etype = str(entry.get("type") or "").upper()
+        role = str(entry.get("role") or "").lower()
+        if etype == "SYSTEM_MESSAGE":
+            continue
+        if etype == "PLANNER_RESPONSE" or role in {"assistant", "model"}:
+            text = _extract_transcript_text(entry)
+            if text:
+                last_preview = _compact_snippet(text, 160)
+                break
+            tool_calls = entry.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                last_preview = _format_tool_call_summary(tool_calls, active=(status == "running"))
+                if last_preview:
+                    break
+            thinking = entry.get("thinking")
+            if isinstance(thinking, str) and thinking.strip():
+                last_preview = f"Thinking: {_compact_snippet(thinking, 145)}"
+                break
+        elif etype == "USER_INPUT" or role in {"user", "human"}:
+            clean = _clean_user_request_text(_extract_transcript_text(entry))
+            if clean:
+                last_preview = f"Prompt: {_compact_snippet(clean, 150)}"
+                break
+
+    if not last_preview and last_meaningful is not None:
+        raw_text = _extract_transcript_text(last_meaningful)
+        if raw_text:
+            last_preview = _compact_snippet(_clean_generic_tool_output(raw_text), 160)
+
+    updated_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+    return {
+        "id": conv_id,
+        "provider": "agy",
+        "conversation_id": conv_id,
+        "title": title,
+        "model": model,
+        "turn_count": turn_count,
+        "step_count": len(entries),
+        "usage": usage,
+        "status": status,
+        "needs_attention": needs_attention,
+        "preview": last_preview,
+        "updated_at": updated_iso,
+        "source": "transcript",
+    }
+
+
+def _parse_quota_groups(parsed: Any) -> tuple[list[dict[str, Any]], str]:
+    """Extract normalized model-group quota buckets from ``agy usage --json`` output.
+
+    Supports both the standard ``command.data.groups`` envelope returned by ``agy usage --json``
+    and direct top-level ``groups`` arrays.
+    """
+    if not isinstance(parsed, dict):
+        return [], ""
+
+    container: dict[str, Any] = parsed
+    cmd_obj = parsed.get("command")
+    if isinstance(cmd_obj, dict) and isinstance(cmd_obj.get("data"), dict):
+        container = cmd_obj["data"]
+    elif isinstance(parsed.get("data"), dict):
+        container = parsed["data"]
+
+    description = str(container.get("description") or "").strip()
+    raw_groups = container.get("groups")
+    if not isinstance(raw_groups, list):
+        return [], description
+
+    groups: list[dict[str, Any]] = []
+    for grp in raw_groups:
+        if not isinstance(grp, dict):
+            continue
+        raw_buckets = grp.get("buckets")
+        if not isinstance(raw_buckets, list):
+            continue
+        buckets: list[dict[str, Any]] = []
+        for b in raw_buckets:
+            if not isinstance(b, dict):
+                continue
+            frac = b.get("remaining_fraction")
+            if isinstance(frac, (int, float)):
+                rem_pct = round(max(0.0, min(1.0, float(frac))) * 100.0, 1)
+            elif isinstance(b.get("remaining_pct"), (int, float)):
+                rem_pct = round(max(0.0, min(100.0, float(b["remaining_pct"]))), 1)
+            else:
+                continue
+            window = str(b.get("window") or "")
+            raw_name = str(b.get("name") or window or b.get("id") or "Limit")
+            short_label = (
+                "Weekly"
+                if window == "weekly" or "weekly" in raw_name.lower()
+                else "5-Hour"
+                if window == "5h" or "five hour" in raw_name.lower() or "5-hour" in raw_name.lower()
+                else raw_name
+            )
+            buckets.append(
+                {
+                    "id": str(b.get("id") or short_label.lower()),
+                    "name": raw_name,
+                    "label": short_label,
+                    "window": window,
+                    "remaining_pct": rem_pct,
+                    "used_pct": round(100.0 - rem_pct, 1),
+                    "reset_time": str(b.get("reset_time") or "") or None,
+                    "description": str(b.get("description") or "").strip() or None,
+                }
+            )
+        if buckets:
+            groups.append(
+                {
+                    "name": str(grp.get("name") or "Models"),
+                    "description": str(grp.get("description") or "").strip() or None,
+                    "buckets": buckets,
+                }
+            )
+    return groups, description
+
+
+def _normalize_usage_dict(raw: dict[str, Any]) -> dict[str, int]:
+    """Normalize a token-usage mapping into consistent integer counts."""
+    out: dict[str, int] = {}
+    for key in ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens", "total_tokens"):
+        val = raw.get(key)
+        if isinstance(val, (int, float)) and val >= 0:
+            out[key] = int(val)
+    if "total_tokens" not in out and (out.get("input_tokens") or out.get("output_tokens")):
+        out["total_tokens"] = out.get("input_tokens", 0) + out.get("output_tokens", 0)
+    return out
+
+
+def _accumulate_transcript_usage(usage: dict[str, int], entry: dict[str, Any]) -> None:
+    """Add per-step token counters from one Antigravity ``PLANNER_RESPONSE`` into ``usage``."""
+    added = False
+    for key in ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens"):
+        val = entry.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            usage[key] = usage.get(key, 0) + int(val)
+            added = True
+    if added:
+        # Match agy's own `total_tokens` convention (`input_tokens + output_tokens`),
+        # keeping `cache_read_tokens` broken out separately.
+        usage["total_tokens"] = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+
+
+def _parse_codex_transcript_entry(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert one OpenAI Codex CLI session JSONL line into normalized Dazzle events."""
+    ts = str(entry.get("timestamp") or entry.get("created_at") or "")
+    etype = str(entry.get("type") or "").lower()
+    payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
+    role = str(payload.get("role") or "").lower()
+    events: list[dict[str, Any]] = []
+
+    if etype in {"session_meta", "turn_context"}:
+        return events
+
+    if role == "user":
+        text = _extract_transcript_text(payload)
+        if text:
+            events.append({"kind": "user", "text": text, "ts": ts})
+        return events
+
+    if role == "assistant":
+        text = _extract_transcript_text(payload)
+        if text:
+            events.append({"kind": "assistant", "text": text, "ts": ts})
+        return events
+
+    if etype in {"item.started", "item.completed"} and isinstance(entry.get("item"), dict):
+        return _extract_codex_item_events(etype, entry["item"], ts)
+
+    ptype = str(payload.get("type") or "").lower()
+    if ptype == "function_call":
+        name = str(payload.get("name") or "tool")
+        events.append({"kind": "tool_call", "name": name, "args": payload.get("arguments"), "ts": ts})
+    elif ptype == "function_call_output":
+        out = str(payload.get("output") or "").strip()
+        if out:
+            events.append({"kind": "tool_result", "name": "tool", "text": out[:2000], "ts": ts})
+    elif ptype == "reasoning":
+        text = _extract_transcript_text(payload)
+        if text:
+            events.append({"kind": "thought", "text": text, "ts": ts})
+    return events
+
+
+def _load_codex_transcript_events(log_path: Path) -> list[dict[str, Any]]:
+    """Read and normalize conversation events from a local Codex CLI ``.jsonl`` session log."""
+    events: list[dict[str, Any]] = []
+    try:
+        lines = log_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return events
+
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict):
+            events.extend(_parse_codex_transcript_entry(entry))
+    return events
+
+
+def _summarize_codex_transcript(log_path: Path, mtime: float) -> dict[str, Any] | None:
+    """Build compact monitor metadata (title, cwd, status, preview) for one Codex CLI log."""
+    thread_id = log_path.stem
+    title = f"Codex {thread_id[:8]}"
+    cwd = ""
+    needs_attention = False
+    status = "idle"
+    last_preview = ""
+    turn_count = 0
+
+    try:
+        lines = log_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        etype = str(entry.get("type") or "").lower()
+        payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
+        if etype == "session_meta":
+            if payload.get("id"):
+                thread_id = str(payload["id"])
+            if payload.get("cwd"):
+                cwd = str(payload["cwd"])
+        elif etype == "thread.started" and entry.get("thread_id"):
+            thread_id = str(entry["thread_id"])
+        else:
+            role = str(payload.get("role") or "").lower()
+            text = _extract_transcript_text(payload)
+            if role == "user" and text:
+                turn_count += 1
+                if title.startswith("Codex "):
+                    title = _compact_snippet(text.splitlines()[0], 72)
+
+    for raw in reversed(lines[-20:]):
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
+        role = str(payload.get("role") or "").lower()
+        text = _extract_transcript_text(payload)
+        if text:
+            last_preview = _compact_snippet(text, 160)
+        if role == "assistant" and text:
+            if text.strip().endswith("?"):
+                needs_attention = True
+                status = "waiting_input"
+            break
+
+    updated_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+    return {
+        "id": f"codex:{thread_id}",
+        "provider": "codex",
+        "conversation_id": thread_id,
+        "cwd": cwd,
+        "title": title,
+        "turn_count": turn_count,
+        "status": status,
+        "needs_attention": needs_attention,
+        "preview": last_preview,
+        "updated_at": updated_iso,
+        "source": "codex_session",
+    }
 
 
 def _extract_transcript_text(entry: dict[str, Any]) -> str:
