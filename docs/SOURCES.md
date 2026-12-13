@@ -28,6 +28,7 @@ This guide explains how to configure every built-in Dazzle data source and visua
    - [`shell` / `script`](#shell--script)
    - [`python`](#python)
 7. [Visual Panel Reference (Including Read-Only AI Monitor)](#7-visual-panel-reference)
+   - [Custom Python Plotly Charts (`python_chart`)](#custom-python-plotly-charts-python_chart)
 
 ---
 
@@ -494,6 +495,69 @@ Each tab under `tabs:` has a `grid: { rows: 2, cols: 2 }` and a list of `panels:
 | `html` | Optional | Inline `html: "..."`, external `iframe_url: "https://..."`, or HTML returned by a source. |
 | `agent` | No | Full interactive AI coding workspace (`agy` / `codex`): `default_provider: auto\|agy\|codex`, `default_cwd`, `default_mode: plan\|accept-edits\|auto`, `default_model`, `show_external_sessions`. |
 | `agent_monitor` | No | **Read-only compact AI progress monitor** designed for a 1×1 Overview frame. Shows live status dots, running/waiting counts, streaming tool/assistant previews, and an `"Open AI Tab →"` button. Options: `show_external_sessions` (default `true`), `max_sessions` (default `8`), `agent_tab` (optional target tab name). *(You can also enable this mode on `type: agent` by setting `read_only: true`.)* |
+
+### Custom Python Plotly Charts (`python_chart`)
+
+Set `type: chart` with `python_chart: path/to/file.py:function_name` to build any custom Plotly figure in Python (hot-reloaded automatically when you save the file).
+
+Dazzle always invokes your chart function with **two positional arguments**:
+
+```python
+def build_my_chart(data: Any, visual: dict[str, Any]) -> go.Figure | dict[str, Any]:
+```
+
+- **`data`**: The payload returned by the panel's `source:` (for tabular sources, a `list[dict]`).
+- **`visual`**: A `dict` containing the panel's entire `visual:` block from `dashboard.yaml`—including both built-in fields (`x`, `y`, `x_title`, `y_title`, `color`, `thresholds`, etc.) and **any custom keys** you add under `visual:`. If your chart doesn't need YAML options, you can name the parameter `_visual` to mark it unused.
+
+> **Passing options & lists from YAML:** Keep `python_chart:` strictly as `path/to/file.py:function_name` (do not append arguments to that line). Put options as normal YAML `key: value` pairs under `visual:`, and use standard YAML list syntax (`[NVDA, MSFT]` or `- NVDA` lines) so Python receives a real `list`. Note that unset built-in visual fields still exist in `visual` with `None` as their default value, so prefer `visual.get("y_title") or "Default Title"` for built-in keys.
+
+**Example `dashboard.yaml`:**
+
+```yaml
+- title: Watchlist Movers
+  source: watchlist
+  visual:
+    type: chart
+    python_chart: plugins/my_charts.py:build_watchlist_chart
+    y_title: "Daily Move (%)"
+    up_color: "#34d399"
+    down_color: "#f87171"
+    symbols: [NVDA, MSFT, GOOGL]   # or block list with `- NVDA`
+```
+
+**Matching Python function (`plugins/my_charts.py`):**
+
+```python
+from typing import Any
+import plotly.graph_objects as go
+
+
+def build_watchlist_chart(rows: list[dict[str, Any]], visual: dict[str, Any]) -> go.Figure:
+    allowed = visual.get("symbols")  # ["NVDA", "MSFT", "GOOGL"] or None
+    if allowed:
+        rows = [r for r in rows if r["symbol"] in allowed]
+
+    up_color = visual.get("up_color", "#34d399")
+    down_color = visual.get("down_color", "#f87171")
+    y_title = visual.get("y_title") or "Daily Change (%)"
+
+    fig = go.Figure(
+        data=[
+            go.Bar(
+                x=[r["symbol"] for r in rows],
+                y=[r["change_pct"] for r in rows],
+                marker_color=[up_color if r["change_pct"] >= 0 else down_color for r in rows],
+            )
+        ]
+    )
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        yaxis_title=y_title,
+    )
+    return fig
+```
 
 ### Example: Adding the Read-Only AI Progress Monitor to Tab 1
 
