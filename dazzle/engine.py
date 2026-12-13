@@ -10,16 +10,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+import yaml
+from dotenv import load_dotenv
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from dazzle.agent import AgentManager
 from dazzle.charts import build_plotly_figure
-from dazzle.config import DashboardConfig, PanelConfig, SourceConfig, load_config, resolve_path
+from dazzle.config import DashboardConfig, PanelConfig, SourceConfig, expand_env_vars, load_config, resolve_path
 from dazzle.models import SourcePayload, SourceState
-from dazzle.sources import fetch_source, get_watched_paths, mutate_source
+from dazzle.sources import SOURCE_FETCHERS, fetch_source, get_watched_paths, mutate_source
 from dazzle.sources.script import coerce_to_payload, load_python_callable, split_python_spec
 from dazzle.store import DashboardStore
+from dazzle.yaml_editor import (
+    EDITOR_SCHEMA,
+    atomic_write_text,
+    extract_source_fields,
+    read_raw_yaml_file,
+    update_dashboard_yaml,
+    validate_raw_yaml,
+)
 
 logger = logging.getLogger("dazzle")
 
@@ -77,6 +87,9 @@ class DashboardEngine:
         self._observer: Observer | None = None
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._source_locks: dict[str, asyncio.Lock] = {}
+        self._config_lock = asyncio.Lock()
+        self._suppress_config_reload_until: float = 0.0
+        self._started = False
         self._watched_sources: dict[Path, set[str]] = {}
         self._watched_plugin_files: set[Path] = set()
         self._shutting_down = False
@@ -92,6 +105,7 @@ class DashboardEngine:
     async def start(self) -> None:
         """Start background source polling tasks and the watchdog filesystem observer."""
         self._shutting_down = False
+        self._started = True
         self._loop = asyncio.get_running_loop()
         self._start_schedulers()
         self._start_watcher()
@@ -125,6 +139,7 @@ class DashboardEngine:
 
     async def stop(self) -> None:
         """Gracefully close WebSocket subscribers, agent subprocesses, schedulers, and SQLite."""
+        self._started = False
         self.close_subscribers()
         await self.agent_manager.stop_all()
         await self._stop_schedulers()
@@ -157,12 +172,17 @@ class DashboardEngine:
 
     # --- Scheduling & File Watching ------------------------------------------------
 
-    def _start_schedulers(self) -> None:
+    def _start_schedulers(self, skip_initial_refresh: set[str] | None = None) -> None:
         """Spawn one background refresh task per configured data source."""
+        skip = skip_initial_refresh or set()
         for source_id, source_cfg in self.config.sources.items():
             self._source_locks.setdefault(source_id, asyncio.Lock())
             task = asyncio.create_task(
-                self._source_loop(source_id, source_cfg),
+                self._source_loop(
+                    source_id,
+                    source_cfg,
+                    initial_refresh=source_id not in skip,
+                ),
                 name=f"dazzle-source-{source_id}",
             )
             self._tasks.append(task)
@@ -175,9 +195,16 @@ class DashboardEngine:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
 
-    async def _source_loop(self, source_id: str, source_cfg: SourceConfig) -> None:
-        """Fetch *source_id* immediately on startup, then repeat on its configured interval."""
-        await self.refresh_source(source_id)
+    async def _source_loop(
+        self,
+        source_id: str,
+        source_cfg: SourceConfig,
+        *,
+        initial_refresh: bool = True,
+    ) -> None:
+        """Fetch *source_id* on startup (unless skipped) and repeat on its configured interval."""
+        if initial_refresh:
+            await self.refresh_source(source_id)
         interval = source_cfg.interval_seconds
         if not interval:
             return
@@ -239,6 +266,9 @@ class DashboardEngine:
     async def _handle_file_change(self, changed_path: Path) -> None:
         """Route a changed file path to config reload, plugin refresh, or source refresh."""
         if changed_path == self.config_path:
+            # Skip redundant reload right after an in-browser save already reloaded synchronously.
+            if time.monotonic() < self._suppress_config_reload_until:
+                return
             await self.reload_config()
             return
 
@@ -256,6 +286,11 @@ class DashboardEngine:
 
     async def reload_config(self) -> bool:
         """Hot-reload dashboard.yaml; keep previous valid config running if YAML has an error."""
+        async with self._config_lock:
+            return await self._reload_config_locked()
+
+    async def _reload_config_locked(self) -> bool:
+        """Reload ``dashboard.yaml`` while holding ``_config_lock`` and skip unchanged cached sources."""
         last_exc: Exception | None = None
         new_config = None
         new_base = None
@@ -277,16 +312,149 @@ class DashboardEngine:
             await self.broadcast({"type": "config_error", "error": self.config_error})
             return False
 
+        old_sources = self.config.sources
+        skip_initial_refresh: set[str] = set()
+        for source_id, new_src in new_config.sources.items():
+            old_src = old_sources.get(source_id)
+            if (
+                old_src is not None
+                and old_src.model_dump() == new_src.model_dump()
+                and self.store.get_state(source_id) is not None
+            ):
+                skip_initial_refresh.add(source_id)
+
+        for stale_id in set(self._source_locks) - set(new_config.sources):
+            self._source_locks.pop(stale_id, None)
+
         self.config_error = None
         await self._stop_schedulers()
         self._stop_watcher()
         self.config = new_config
         self.base_dir = new_base
         self.agent_manager.base_dir = new_base
-        self._start_schedulers()
-        self._start_watcher()
+        if self._started:
+            self._start_schedulers(skip_initial_refresh=skip_initial_refresh)
+            self._start_watcher()
         await self.broadcast({"type": "dashboard_reloaded"})
         return True
+
+    # --- Visual Editor Config Management -------------------------------------------
+
+    def get_editor_payload(self) -> dict[str, Any]:
+        """Return unexpanded ``dashboard.yaml`` sections, raw text, and discovered source fields."""
+        raw_yaml, _has_bom, _eol = read_raw_yaml_file(self.config_path)
+        parsed = yaml.safe_load(raw_yaml) or {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+
+        states = self.store.get_all_states()
+        raw_sources = parsed.get("sources") if isinstance(parsed.get("sources"), dict) else {}
+        source_fields = {
+            sid: extract_source_fields(states.get(sid), self.config.sources.get(sid))
+            for sid in raw_sources
+        }
+
+        return {
+            "config_path": str(self.config_path),
+            "server": parsed.get("server") if isinstance(parsed.get("server"), dict) else {},
+            "sources": raw_sources,
+            "tabs": parsed.get("tabs") if isinstance(parsed.get("tabs"), list) else [],
+            "raw_yaml": raw_yaml,
+            "source_fields": source_fields,
+            "schema": EDITOR_SCHEMA,
+        }
+
+    async def save_editor_config(
+        self,
+        *,
+        server: dict[str, Any] | None = None,
+        sources: dict[str, Any] | None = None,
+        tabs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Patch, validate, atomically write, and reload ``dashboard.yaml`` from structured edits."""
+        async with self._config_lock:
+            raw_yaml, has_bom, eol = read_raw_yaml_file(self.config_path)
+            updated_yaml = update_dashboard_yaml(
+                raw_yaml,
+                server=server,
+                sources=sources,
+                tabs=tabs,
+            )
+            validate_raw_yaml(updated_yaml, self.base_dir)
+            self._suppress_config_reload_until = time.monotonic() + 1.0
+            atomic_write_text(self.config_path, updated_yaml, has_bom=has_bom, eol=eol)
+            await self._reload_config_locked()
+            return {
+                "status": "ok",
+                "raw_yaml": updated_yaml,
+                "snapshot": self.build_dashboard_snapshot(),
+            }
+
+    async def save_raw_yaml(self, raw_yaml: str) -> dict[str, Any]:
+        """Validate and atomically save raw ``dashboard.yaml`` text, preserving BOM/EOL."""
+        async with self._config_lock:
+            _existing, has_bom, eol = read_raw_yaml_file(self.config_path)
+            normalized = raw_yaml.replace("\r\n", "\n").replace("\r", "\n")
+            if normalized and not normalized.endswith("\n"):
+                normalized += "\n"
+            validate_raw_yaml(normalized, self.base_dir)
+            self._suppress_config_reload_until = time.monotonic() + 1.0
+            atomic_write_text(self.config_path, normalized, has_bom=has_bom, eol=eol)
+            await self._reload_config_locked()
+            return {
+                "status": "ok",
+                "raw_yaml": normalized,
+                "snapshot": self.build_dashboard_snapshot(),
+            }
+
+    async def test_source_config(self, raw_source: dict[str, Any]) -> dict[str, Any]:
+        """Validate a candidate source config and run a one-shot test fetch with preview."""
+        env_file = self.base_dir / ".env"
+        if env_file.exists():
+            load_dotenv(env_file, override=False)
+
+        expanded = expand_env_vars(dict(raw_source or {}))
+        source_cfg = SourceConfig.model_validate(expanded)
+        if source_cfg.type not in SOURCE_FETCHERS:
+            supported = ", ".join(sorted(SOURCE_FETCHERS))
+            raise ValueError(f"Unknown source type '{source_cfg.type}'. Supported types: {supported}.")
+        _ = source_cfg.interval_seconds
+        _ = source_cfg.stale_after_seconds
+
+        try:
+            payload = await asyncio.to_thread(fetch_source, source_cfg, self.base_dir)
+            if source_cfg.transform:
+                payload = await asyncio.to_thread(self._apply_transform, payload, source_cfg.transform)
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "error", "error": str(exc)}
+
+        fields: list[str] = []
+        row_count: int | None = None
+        preview: Any = payload.data
+
+        if isinstance(payload.data, list):
+            row_count = len(payload.data)
+            for row in payload.data[:25]:
+                if isinstance(row, dict):
+                    for key in row.keys():
+                        if str(key) not in fields:
+                            fields.append(str(key))
+            preview = payload.data[:5]
+        elif isinstance(payload.data, dict):
+            fields = [str(k) for k in payload.data.keys()]
+        elif isinstance(payload.data, str) and len(payload.data) > 800:
+            preview = payload.data[:800] + "\n..."
+
+        if source_cfg.record_history and "recorded_at" not in fields:
+            fields.append("recorded_at")
+
+        return {
+            "status": "ok",
+            "shape": payload.shape,
+            "fields": fields,
+            "row_count": row_count,
+            "preview": preview,
+        }
 
     # --- Source Execution & Mutations ----------------------------------------------
 

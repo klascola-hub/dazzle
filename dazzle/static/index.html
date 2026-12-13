@@ -5,7 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Dazzle</title>
   <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/editor.css" />
   <script src="/vendor/plotly.min.js" defer></script>
+  <script src="/static/editor.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -20,14 +22,18 @@
           <span class="dot"></span>
           <span class="conn-label">Live</span>
         </span>
+        <button class="btn-icon" id="edit-mode-btn" title="Toggle layout & config editor">✎ Edit</button>
         <button class="btn-icon" id="refresh-all-btn" title="Refresh all sources">↻ Refresh All</button>
         <button class="btn-icon hidden" id="logout-btn" title="Sign out">Lock</button>
       </div>
     </header>
 
+    <div class="edit-bar hidden" id="edit-bar"></div>
     <div class="config-banner hidden" id="config-banner"></div>
 
     <main class="viewport-grid" id="grid-container"></main>
   </div>
+  <div id="editor-modal-root"></div>
+  <div class="editor-toast hidden" id="editor-toast"></div>
 </body>
 </html>

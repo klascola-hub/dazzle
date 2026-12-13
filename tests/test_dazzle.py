@@ -29,6 +29,7 @@ from dazzle.sources.http import fetch_http_json, fetch_rss
 from dazzle.sources.script import split_python_spec
 from dazzle.sources.sql import build_sql_connection_url
 from dazzle.store import DashboardStore
+from dazzle.yaml_editor import atomic_write_text, read_raw_yaml_file, update_dashboard_yaml
 
 
 def test_parse_duration() -> None:
@@ -1045,3 +1046,312 @@ tabs:
             with pytest.raises(WebSocketDisconnect) as exc_info:
                 ws.receive_json()
             assert exc_info.value.code == 1001
+
+
+def test_yaml_editor_round_trip_preserves_comments_env_bom_crlf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify round-trip YAML patching preserves comments, ${ENV_VAR}, BOM, and CRLF."""
+    import yaml
+
+    monkeypatch.setenv("SECRET_TOKEN", "expanded-secret-value")
+    (tmp_path / "metrics.csv").write_text("day,tickets\nMon,5\nTue,8\n", encoding="utf-8")
+    (tmp_path / "notes.md").write_text("# Notes\nHello\n", encoding="utf-8")
+
+    raw_crlf = (
+        "# Top file header comment\r\n"
+        "server:\r\n"
+        "  title: Dazzle\r\n"
+        "  network_access: false  # Keep private on localhost\r\n"
+        "  db_path: cache.db\r\n"
+        "\r\n"
+        "sources:\r\n"
+        "  # CSV metrics source\r\n"
+        "  metrics:\r\n"
+        "    type: file\r\n"
+        "    path: metrics.csv\r\n"
+        "    watch: true\r\n"
+        "\r\n"
+        "  # API source using env secret\r\n"
+        "  api_feed:\r\n"
+        "    type: http_json\r\n"
+        "    url: \"https://example.com/data\"\r\n"
+        "    headers:\r\n"
+        "      Authorization: \"Bearer ${SECRET_TOKEN}\"\r\n"
+        "\r\n"
+        "  # --- Commented-out future examples ---\r\n"
+        "  # future_sql:\r\n"
+        "  #   type: sql\r\n"
+        "\r\n"
+        "tabs:\r\n"
+        "  # Primary overview tab\r\n"
+        "  - name: Overview\r\n"
+        "    grid: { rows: 2, cols: 2 }\r\n"
+        "    panels:\r\n"
+        "      - title: Ticket Chart\r\n"
+        "        source: metrics\r\n"
+        "        visual:\r\n"
+        "          type: chart\r\n"
+        "          chart_type: line\r\n"
+        "          x: day\r\n"
+        "          y: [tickets]\r\n"
+        "\r\n"
+        "      - title: Quick HTML\r\n"
+        "        visual:\r\n"
+        "          type: html\r\n"
+        "          html: |\r\n"
+        "            <div>Line 1</div>\r\n"
+        "            <div>Line 2</div>\r\n"
+    )
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_bytes(b"\xef\xbb\xbf" + raw_crlf.encode("utf-8"))
+
+    loaded_raw, has_bom, eol = read_raw_yaml_file(cfg_file)
+    assert has_bom is True
+    assert eol == "\r\n"
+
+    parsed = yaml.safe_load(loaded_raw)
+    # Reorder panels and add a new source while leaving existing sources untouched.
+    next_tabs = list(parsed["tabs"])
+    next_tabs[0]["panels"] = list(reversed(next_tabs[0]["panels"]))
+    next_sources = dict(parsed["sources"])
+    next_sources["notes"] = {"type": "markdown_file", "path": "notes.md", "watch": True}
+
+    updated = update_dashboard_yaml(loaded_raw, sources=next_sources, tabs=next_tabs)
+    atomic_write_text(cfg_file, updated, has_bom=has_bom, eol=eol)
+
+    final_bytes = cfg_file.read_bytes()
+    assert final_bytes.startswith(b"\xef\xbb\xbf")
+    final_text = final_bytes.decode("utf-8-sig")
+    assert "\r\n" in final_text
+    assert "# Top file header comment" in final_text
+    assert "network_access: false  # Keep private on localhost" in final_text
+    assert "# CSV metrics source" in final_text
+    assert "# --- Commented-out future examples ---" in final_text
+    assert "# Primary overview tab" in final_text
+    assert "${SECRET_TOKEN}" in final_text
+    assert "expanded-secret-value" not in final_text
+    assert "grid: {rows: 2, cols: 2}" in final_text or "grid: { rows: 2, cols: 2 }" in final_text
+    assert "html: |" in final_text
+
+    reloaded_cfg, _ = load_config(cfg_file)
+    assert reloaded_cfg.tabs[0].panels[0].title == "Quick HTML"
+    assert reloaded_cfg.tabs[0].panels[1].title == "Ticket Chart"
+    assert reloaded_cfg.sources["api_feed"].extra_params()["headers"]["Authorization"] == "Bearer expanded-secret-value"
+    assert "notes" in reloaded_cfg.sources
+
+
+def test_visual_editor_api_crud_validation_and_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise GET/PUT /api/config/editor, PUT /api/config/raw, and POST /api/config/test-source."""
+    monkeypatch.setenv("MY_API_KEY", "secret-key-999")
+    (tmp_path / "metrics.csv").write_text("date,open_tickets,closed_tickets\n2026-12-10,5,3\n", encoding="utf-8")
+    (tmp_path / "extra.csv").write_text("item,qty\nServers,4\n", encoding="utf-8")
+
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text(
+        """# Editor API test config
+server:
+  title: Editor Test
+  db_path: cache.db
+
+sources:
+  # Primary CSV metrics
+  metrics:
+    type: file
+    path: metrics.csv
+    watch: true
+
+  api_stub:
+    type: http_json
+    url: "https://example.invalid/${MY_API_KEY}"
+
+tabs:
+  - name: Main
+    grid: { rows: 2, cols: 2 }
+    panels:
+      - title: Metrics Table
+        source: metrics
+        visual:
+          type: table
+""",
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg_file)
+    with TestClient(app) as client:
+        # Static editor assets & HTML hook
+        html_resp = client.get("/")
+        assert html_resp.status_code == 200
+        assert "edit-mode-btn" in html_resp.text
+        assert client.get("/static/editor.js").status_code == 200
+        assert client.get("/static/editor.css").status_code == 200
+
+        # GET /api/config/editor returns unexpanded ${ENV_VAR} and discovered fields
+        ed = client.get("/api/config/editor")
+        assert ed.status_code == 200
+        ed_data = ed.json()
+        assert ed_data["sources"]["api_stub"]["url"] == "https://example.invalid/${MY_API_KEY}"
+        assert "secret-key-999" not in ed_data["raw_yaml"]
+        assert set(ed_data["source_fields"]["metrics"]) == {"date", "open_tickets", "closed_tickets"}
+
+        # POST /api/config/test-source (valid + invalid)
+        test_ok = client.post(
+            "/api/config/test-source",
+            json={"config": {"type": "file", "path": "extra.csv"}},
+        )
+        assert test_ok.status_code == 200
+        assert test_ok.json()["status"] == "ok"
+        assert test_ok.json()["fields"] == ["item", "qty"]
+        assert test_ok.json()["row_count"] == 1
+
+        test_err = client.post(
+            "/api/config/test-source",
+            json={"config": {"type": "file", "path": "missing.csv"}},
+        )
+        assert test_err.status_code == 200
+        assert test_err.json()["status"] == "error"
+
+        # PUT /api/config/editor: add source, add tab, add panel, rename source
+        next_sources = dict(ed_data["sources"])
+        next_sources["inventory"] = {"type": "file", "path": "extra.csv"}
+        next_tabs = list(ed_data["tabs"])
+        next_tabs.append(
+            {
+                "name": "Inventory",
+                "grid": {"rows": 1, "cols": 2},
+                "panels": [
+                    {"title": "Inventory Table", "source": "inventory", "visual": {"type": "table"}},
+                    {"title": "Quick Note", "visual": {"type": "html", "html": "<p>Hi</p>"}},
+                ],
+            }
+        )
+        put_ok = client.put("/api/config/editor", json={"sources": next_sources, "tabs": next_tabs})
+        assert put_ok.status_code == 200
+        snap = put_ok.json()["snapshot"]
+        assert [t["name"] for t in snap["tabs"]] == ["Main", "Inventory"]
+        assert "# Editor API test config" in cfg_file.read_text(encoding="utf-8")
+        assert "${MY_API_KEY}" in cfg_file.read_text(encoding="utf-8")
+
+        # Invalid update (unknown source reference) returns 400 and leaves disk untouched
+        before_bad = cfg_file.read_text(encoding="utf-8")
+        bad_tabs = list(next_tabs)
+        bad_tabs[0] = {
+            "name": "Main",
+            "grid": {"rows": 2, "cols": 2},
+            "panels": [{"title": "Broken", "source": "does_not_exist", "visual": {"type": "table"}}],
+        }
+        put_bad = client.put("/api/config/editor", json={"tabs": bad_tabs})
+        assert put_bad.status_code == 400
+        assert cfg_file.read_text(encoding="utf-8") == before_bad
+
+        # PUT /api/config/raw: invalid YAML rejected cleanly, valid YAML saved & reloaded
+        raw_bad = client.put("/api/config/raw", json={"raw_yaml": "tabs: [unclosed"})
+        assert raw_bad.status_code == 400
+        assert cfg_file.read_text(encoding="utf-8") == before_bad
+
+        updated_raw = before_bad.replace("title: Editor Test", "title: Editor Test Updated")
+        raw_ok = client.put("/api/config/raw", json={"raw_yaml": updated_raw})
+        assert raw_ok.status_code == 200
+        assert client.get("/api/dashboard").json()["title"] == "Editor Test Updated"
+
+
+def test_visual_editor_protected_in_network_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Confirm /api/config/* routes require session auth when network_access is true."""
+    monkeypatch.setenv("DAZZLE_PASSWORD", "lan-editor-secret")
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text(
+        """
+server:
+  title: Locked Editor
+  network_access: true
+  db_path: cache.db
+sources: {}
+tabs:
+  - name: Main
+    grid: { rows: 1, cols: 1 }
+    panels:
+      - title: Note
+        visual: { type: html, html: "<p>Locked</p>" }
+""",
+        encoding="utf-8",
+    )
+    app = create_app(cfg_file)
+    try:
+        with TestClient(app) as client:
+            assert client.get("/api/config/editor").status_code == 401
+            assert client.put("/api/config/editor", json={"tabs": []}).status_code == 401
+            assert client.put("/api/config/raw", json={"raw_yaml": "server: {}"}).status_code == 401
+            assert client.post("/api/config/test-source", json={"config": {"type": "shell", "command": "echo hi"}}).status_code == 401
+
+            assert client.post("/api/auth/login", json={"password": "lan-editor-secret"}).status_code == 200
+            assert client.get("/api/config/editor").status_code == 200
+    finally:
+        monkeypatch.delenv("DAZZLE_PASSWORD", raising=False)
+
+
+def test_reload_config_skips_redundant_refetch_for_unchanged_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Confirm layout-only edits reload tabs immediately without re-fetching unchanged cached sources."""
+    import dazzle.engine as engine_mod
+
+    fetch_counts = {"s1": 0, "s2": 0}
+    real_fetch = engine_mod.fetch_source
+
+    def counted_fetch(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
+        path_name = str(source_cfg.extra_params().get("path", ""))
+        if "s1.csv" in path_name:
+            fetch_counts["s1"] += 1
+        elif "s2.csv" in path_name:
+            fetch_counts["s2"] += 1
+        return real_fetch(source_cfg, base_dir)
+
+    monkeypatch.setattr(engine_mod, "fetch_source", counted_fetch)
+
+    (tmp_path / "s1.csv").write_text("k,v\na,1\n", encoding="utf-8")
+    (tmp_path / "s2.csv").write_text("k,v\nb,2\n", encoding="utf-8")
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text(
+        """
+server:
+  title: Smart Reload Test
+  db_path: cache.db
+sources:
+  s1:
+    type: file
+    path: s1.csv
+tabs:
+  - name: Main
+    grid: { rows: 1, cols: 2 }
+    panels:
+      - title: S1 Table
+        source: s1
+        visual: { type: table }
+""",
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg_file)
+    with TestClient(app) as client:
+        assert fetch_counts["s1"] == 1
+        assert fetch_counts["s2"] == 0
+
+        # Layout-only change: rename tab and adjust grid without modifying s1.
+        ed = client.get("/api/config/editor").json()
+        tabs = list(ed["tabs"])
+        tabs[0]["name"] = "Renamed Main"
+        assert client.put("/api/config/editor", json={"tabs": tabs}).status_code == 200
+        assert fetch_counts["s1"] == 1
+
+        # Adding a brand-new source s2 fetches s2 immediately while still skipping s1.
+        sources = dict(ed["sources"])
+        sources["s2"] = {"type": "file", "path": "s2.csv"}
+        tabs[0]["panels"].append({"title": "S2 Table", "source": "s2", "visual": {"type": "table"}})
+        assert client.put("/api/config/editor", json={"sources": sources, "tabs": tabs}).status_code == 200
+        time.sleep(0.1)
+        assert fetch_counts["s1"] == 1
+        assert fetch_counts["s2"] == 1

@@ -7,6 +7,7 @@ A lightweight, reconfigurable personal dashboard powered by **Python**, **YAML**
 - **Offline & VPN friendly**: Latest data is always cached locally in SQLite; if a database or API is unreachable, Dazzle keeps displaying cached data with a subtle **Stale / Cached** badge.
 - **Human-editable charts**: Standard charts take ~5 lines of YAML; custom charts take ~15 lines of standard Python Plotly.
 - **Built-in Phase 2 capabilities**: Interactive AI Agent panel supporting both **Antigravity (`agy`)** and **OpenAI Codex CLI (`codex`)** (with graceful degradation when neither is installed), Google Workspace & Tasks connectors, and opt-in home-network hosting with password login.
+- **Hybrid Visual Editor (Phase 3)**: Click **✎ Edit** in the browser topbar to rearrange panels via drag-and-drop, resize grids, configure all 8 visual types (with auto-discovered field suggestions), manage & test-run all 12 data sources, or edit raw YAML—while writing cleanly back to `dashboard.yaml` and preserving comments, `${ENV_VAR}` placeholders, UTF-8 BOMs, and Windows `CRLF` line endings.
 
 ## Quick Start
 
@@ -116,6 +117,17 @@ Dazzle shuts down cleanly on `SIGINT` (`Ctrl+C`) or `SIGTERM` (`kill <pid>`), st
   journalctl --user -u dazzle -f
   ```
 
+## In-Browser Hybrid Visual Editor
+
+Click **✎ Edit** in the top-right bar to switch into Edit Mode without leaving the dashboard:
+
+- **Tab & Grid Toolbar:** Rename the active tab, adjust the viewport-locked `Rows × Cols` grid (`1×1` up to `6×6`), reorder (`◀` / `▶`), add (`+ Tab`), or delete tabs.
+- **On-Grid Panel Layout:** Drag and drop panels directly on the grid (or use `←` / `→` header buttons), duplicate (`⧉`), delete (`✕`), or click any empty `+ Add Panel` slot.
+- **Panel & Visual Settings Modal:** Configure titles, `col_span` / `row_span`, target tab, transforms, and visual-specific options across all 8 panel types (`chart`, `kpi`, `table`, `checklist`, `markdown_card`, `html`, `agent`, `agent_monitor`)—with field/column autocomplete populated automatically from cached SQLite payloads.
+- **Data Sources Manager & Live Test:** Create, edit, rename (auto-updating panel references), or delete any of the 12 built-in source types, and click **▶ Test Source** to preview the shape, row count, and discovered fields before saving.
+- **Raw YAML Escape Hatch:** Open **Raw YAML** in the edit bar to inspect or edit `dashboard.yaml` directly with server-side validation before saving.
+- **Clean Round-Trip Serialization:** Edits are validated first, written atomically to `dashboard.yaml`, and preserve comments, commented-out examples, `${ENV_VAR}` placeholders, UTF-8 BOMs, and Windows `CRLF` line endings. Unchanged cached sources are not needlessly re-fetched on layout edits.
+
 ## Built-in Data Sources & Visuals
 
 > **Full Setup Guide:** See **[docs/SOURCES.md](docs/SOURCES.md)** for step-by-step setup instructions, prerequisites, all supported YAML parameters, SQL Server / ODBC examples, and visual panel options.
@@ -150,15 +162,16 @@ dazzle/
 ├── plugins/                 # Drop-in Python sources, transforms, & custom Plotly charts
 ├── sample_data/             # Starter Markdown To-Do, project status cards, and CSV data
 ├── dazzle/
-│   ├── app.py               # FastAPI server, auth middleware, agent API, WebSocket push, & CLI
+│   ├── app.py               # FastAPI server, auth middleware, agent API, config editor API, WebSocket push, & CLI
 │   ├── auth.py              # Optional password login & HMAC-signed HttpOnly session cookies
 │   ├── agent.py             # Multi-provider CLI agent manager (`agy` & `codex`), streamer, & session monitor
 │   ├── config.py            # YAML loader, ${ENV_VAR} expansion, & Pydantic schema
+│   ├── yaml_editor.py       # Comment- and ${ENV_VAR}-preserving round-trip YAML serializer & validator
 │   ├── engine.py            # Scheduler, file watcher, lock-retry logic, transform pipeline, & renderer
 │   ├── store.py             # SQLite cache & opt-in historical snapshot recorder
 │   ├── charts.py            # YAML-to-Plotly builder & custom Python chart loader
 │   ├── sources/             # Connectors: todo_md, google, file, sql, http, script
-│   └── static/              # Minimal zero-build HTML/CSS/JS tabbed grid UI
+│   └── static/              # Minimal zero-build HTML/CSS/JS tabbed grid UI + Hybrid Visual Editor
 └── tests/
 ```
 

@@ -85,8 +85,21 @@ start_dazzle.bat
 
 ---
 
-## 4. Up Next — Phase 3 (Hybrid Visual Editor)
+## 4. Completed — Phase 3 (Hybrid Visual Editor)
 
-- [ ] Real-world testing & feedback polish on Windows (work) and Linux (home)
-- [ ] In-browser UI for rearranging grid panels, adding/editing sources, and tweaking chart/visual settings
-- [ ] Clean round-trip serialization writing edits back to `dashboard.yaml` (preserving readability & comments)
+Status: **Implemented & verified via automated suite** (`21/21` tests passing via `.venv/bin/pytest -v`; awaiting manual browser walkthrough on Windows & Linux)
+
+- [x] **Comment- & Secret-Preserving Round-Trip YAML Engine (`dazzle/yaml_editor.py`):**
+  - Line-level block-scalar-aware patcher (`update_dashboard_yaml`) preserving file headers, inline comments, commented-out examples, untouched sections, `${ENV_VAR}` placeholders, compact `grid: { rows, cols }` & inline list formatting, and `|` literal multiline strings
+  - UTF-8 BOM (`utf-8-sig`) and `CRLF` / `LF` preservation with atomic temp-file writes and `PermissionError` backoff retries
+  - Full pre-save YAML, Pydantic, duration, and connector validation (`validate_raw_yaml`) plus automatic source field/column discovery (`extract_source_fields`)
+- [x] **Editor REST API & Smart Reload (`dazzle/app.py`, `dazzle/engine.py`):**
+  - `GET /api/config/editor`, `PUT /api/config/editor`, `PUT /api/config/raw`, and `POST /api/config/test-source` (automatically protected by LAN session auth when `network_access: true`)
+  - Watcher echo suppression and smart reload skipping redundant immediate re-fetches for unchanged cached sources
+- [x] **In-Browser Hybrid Visual Editor (`dazzle/static/editor.js`, `dazzle/static/editor.css`):**
+  - **✎ Edit** mode toggle & viewport-locked Edit Toolbar (tab rename, `Rows × Cols` grid sizing, tab reorder/add/delete, `+ Add Panel`, `Data Sources`, `Raw YAML`)
+  - Direct on-grid panel rearranging (drag-and-drop + `←`/`→` buttons), duplicate (`⧉`), delete (`✕`), and empty-slot `+ Add Panel` cards
+  - Panel & Visual Settings modal covering all 8 visual types with live field/column autocomplete chips from SQLite cache
+  - Two-pane Data Sources Manager covering all 12 source types, Extra JSON parameters preservation, safe rename/delete checks, and **▶ Test Source** live preview
+  - Raw YAML escape-hatch modal with server-side validation before disk writes
+- [ ] Real-world browser walkthrough & feedback polish on Windows (work) and Linux (home)

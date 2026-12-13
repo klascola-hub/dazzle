@@ -17,6 +17,7 @@ from typing import Any
 
 import plotly
 import uvicorn
+import yaml
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -63,6 +64,26 @@ class LoginRequest(BaseModel):
     """JSON login payload used by ``POST /api/auth/login`` in LAN hosting mode."""
 
     password: str
+
+
+class EditorConfigUpdateRequest(BaseModel):
+    """Partial structured configuration update sent by the browser Visual Editor."""
+
+    server: dict[str, Any] | None = None
+    sources: dict[str, Any] | None = None
+    tabs: list[dict[str, Any]] | None = None
+
+
+class RawYamlUpdateRequest(BaseModel):
+    """Raw ``dashboard.yaml`` text submitted from the in-browser YAML editor."""
+
+    raw_yaml: str
+
+
+class TestSourceRequest(BaseModel):
+    """Candidate source configuration submitted for live one-shot connection testing."""
+
+    config: dict[str, Any]
 
 
 def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
@@ -265,6 +286,41 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
         """Force an immediate refresh of all configured data sources."""
         await engine.refresh_all()
         return {"status": "ok"}
+
+    # --- Hybrid Visual Editor Config API -------------------------------------------
+
+    @app.get("/api/config/editor")
+    async def get_editor_config() -> dict[str, Any]:
+        """Return unexpanded ``dashboard.yaml`` sections, raw text, and source field hints."""
+        return engine.get_editor_payload()
+
+    @app.put("/api/config/editor")
+    async def update_editor_config(req: EditorConfigUpdateRequest) -> dict[str, Any]:
+        """Validate, round-trip serialize, save, and hot-reload structured config edits."""
+        try:
+            return await engine.save_editor_config(
+                server=req.server,
+                sources=req.sources,
+                tabs=req.tabs,
+            )
+        except (ValueError, yaml.YAMLError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/config/raw")
+    async def update_raw_yaml(req: RawYamlUpdateRequest) -> dict[str, Any]:
+        """Validate and save raw ``dashboard.yaml`` edits from the in-browser YAML editor."""
+        try:
+            return await engine.save_raw_yaml(req.raw_yaml)
+        except (ValueError, yaml.YAMLError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/config/test-source")
+    async def test_source_config(req: TestSourceRequest) -> dict[str, Any]:
+        """Validate a candidate source definition and execute a one-shot preview fetch."""
+        try:
+            return await engine.test_source_config(req.config)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/sources/{source_id}/actions")
     async def run_action(source_id: str, req: ActionRequest) -> dict[str, Any]:

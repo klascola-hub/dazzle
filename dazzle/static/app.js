@@ -19,6 +19,8 @@
     grid: document.getElementById("grid-container"),
     banner: document.getElementById("config-banner"),
     conn: document.getElementById("conn-indicator"),
+    editBtn: document.getElementById("edit-mode-btn"),
+    editBar: document.getElementById("edit-bar"),
     refreshAll: document.getElementById("refresh-all-btn"),
     logoutBtn: document.getElementById("logout-btn"),
   };
@@ -121,8 +123,12 @@
     state.panelTimers = [];
   }
 
-  /** Render topbar metadata, tabs, and the currently selected grid tab. */
+  /** Render topbar metadata, tabs, edit toolbar, and the currently selected grid tab. */
   function render() {
+    if (window.DazzleEditor?.isDragging?.()) {
+      window.DazzleEditor.markPendingRender();
+      return;
+    }
     const snap = state.snapshot;
     if (!snap) return;
 
@@ -141,10 +147,11 @@
 
     const tabs = snap.tabs || [];
     if (state.activeTab >= tabs.length) {
-      state.activeTab = 0;
+      state.activeTab = Math.max(0, tabs.length - 1);
     }
 
     renderTabs(tabs);
+    window.DazzleEditor?.renderEditBar?.(els.editBar, snap, state.activeTab);
     renderActiveTab(tabs[state.activeTab]);
   }
 
@@ -187,7 +194,7 @@
     els.grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
     els.grid.style.gridTemplateRows = `repeat(${rows}, minmax(0, 1fr))`;
 
-    tab.panels.forEach((panel) => {
+    tab.panels.forEach((panel, panelIdx) => {
       const card = document.createElement("section");
       card.className = "panel";
       if (panel.alert_level === "warn") card.classList.add("alert-warn");
@@ -195,7 +202,8 @@
       if (panel.col_span > 1) card.style.gridColumn = `span ${panel.col_span}`;
       if (panel.row_span > 1) card.style.gridRow = `span ${panel.row_span}`;
 
-      card.appendChild(buildPanelHeader(panel));
+      const header = buildPanelHeader(panel);
+      card.appendChild(header);
 
       const body = document.createElement("div");
       const extraBodyClass =
@@ -207,9 +215,20 @@
       body.className = `panel-body${extraBodyClass}`;
       card.appendChild(body);
 
+      window.DazzleEditor?.decoratePanel?.(
+        card,
+        header.querySelector(".panel-meta"),
+        state.activeTab,
+        panelIdx,
+        panel,
+        tab
+      );
+
       els.grid.appendChild(card);
       renderPanelBody(panel, body);
     });
+
+    window.DazzleEditor?.appendAddPanelSlot?.(els.grid, state.activeTab, tab);
   }
 
   /** Build a panel header containing its title, status/alert badges, timestamp, and refresh button. */
@@ -1768,6 +1787,25 @@
     drawSidebar();
     drawMain();
     fetchStatus();
+  }
+
+  window.DazzleEditor?.init?.({
+    editButton: els.editBtn,
+    getActiveTab: () => state.activeTab,
+    setActiveTab: (idx) => {
+      state.activeTab = idx;
+    },
+    getSnapshot: () => state.snapshot,
+    setSnapshot: (snap) => {
+      state.snapshot = snap;
+    },
+    requestRender: () => render(),
+  });
+
+  if (els.editBtn) {
+    els.editBtn.addEventListener("click", () => {
+      window.DazzleEditor?.toggleEditMode?.();
+    });
   }
 
   els.refreshAll.addEventListener("click", async () => {

@@ -2,7 +2,7 @@
 
 This guide explains how to configure every built-in Dazzle data source and visual panel directly from `dashboard.yaml`—without needing to read the Python source code.
 
-> **Tip:** Dazzle hot-reloads `dashboard.yaml` whenever you save it. If a source fails to load (for example, while off a corporate VPN), Dazzle keeps showing the last cached snapshot with a **Stale / Cached** badge. You can inspect raw cached data and error messages at `http://127.0.0.1:8000/api/sources`.
+> **Tip:** You can edit `dashboard.yaml` directly (Dazzle hot-reloads it whenever you save) **or** click **✎ Edit** in the browser topbar to configure sources, test connections live, edit visual settings, and rearrange panels—all saved cleanly back to `dashboard.yaml` with comments and `${ENV_VAR}` placeholders intact. If a source fails to load (for example, while off a corporate VPN), Dazzle keeps showing the last cached snapshot with a **Stale / Cached** badge. You can also inspect raw cached data and error messages at `http://127.0.0.1:8000/api/sources`.
 
 ---
 
@@ -482,7 +482,7 @@ sources:
 
 ## 7. Visual Panel Reference
 
-Each tab under `tabs:` has a `grid: { rows: 2, cols: 2 }` and a list of `panels:`. Every panel has `title`, optional `source`, optional `col_span` / `row_span`, optional `transform`, and `visual:`:
+Each tab under `tabs:` has a `grid: { rows: 2, cols: 2 }` and a list of `panels:`. Every panel has `title`, optional `source`, optional `col_span` / `row_span`, optional `transform`, and `visual:`. All of these options—plus live field/column suggestions from your cached sources—can also be edited visually in the browser via **✎ Edit**.
 
 | Visual `type` | Needs `source`? | Key Options |
 | :--- | :--- | :--- |
