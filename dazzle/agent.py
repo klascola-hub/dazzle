@@ -34,6 +34,10 @@ _TRAILING_META_RE = re.compile(
     re.DOTALL,
 )
 _GENERIC_TIMESTAMP_LINE_RE = re.compile(r"^(?:Created At|Completed At):\s+\S+\s*$")
+_PERMISSION_DENIED_CMD_RE = re.compile(
+    r'permission check failed(?:\s+for\s+unsandboxed)?\s+"([^"]+)"',
+    re.IGNORECASE,
+)
 
 
 def find_agy_binary(explicit_path: str | None = None) -> str | None:
@@ -681,7 +685,11 @@ class AgentManager:
                     baseline_lines = 0
 
         saw_result_event = False
+        saw_turn_error = False
+        turn_start_ev_count = len(session.events)
         tail_task: asyncio.Task[Any] | None = None
+        seen_lines = baseline_lines
+        transcript_path: Path | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -691,6 +699,60 @@ class AgentManager:
             )
             session._process = proc
 
+            async def _drain_agy_transcript() -> None:
+                """Read and broadcast any newly appended Antigravity ``transcript.jsonl`` lines."""
+                nonlocal seen_lines, transcript_path, saw_turn_error
+                if not session.conversation_id:
+                    return
+                if transcript_path is None:
+                    transcript_path = self._find_agy_transcript_path(session.conversation_id)
+                    if transcript_path is None:
+                        return
+                try:
+                    lines = await asyncio.to_thread(
+                        lambda p=transcript_path: p.read_text(
+                            encoding="utf-8-sig", errors="replace"
+                        ).splitlines()
+                    )
+                except OSError:
+                    return
+                if len(lines) <= seen_lines:
+                    return
+                new_lines = lines[seen_lines:]
+                seen_lines = len(lines)
+                broadcast_summary = False
+                for raw in new_lines:
+                    if not raw.strip():
+                        continue
+                    try:
+                        entry = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    etype = str(entry.get("type") or "").upper()
+                    if etype in {"USER_INPUT", "SYSTEM_MESSAGE"}:
+                        continue
+                    if etype == "PLANNER_RESPONSE":
+                        _accumulate_transcript_usage(session.usage, entry)
+                    parsed = _parse_agy_transcript_entry(entry)
+                    for ev in parsed:
+                        if ev["kind"] == "user":
+                            continue
+                        if ev["kind"] == "attention":
+                            session.needs_attention = True
+                        elif ev["kind"] == "error":
+                            saw_turn_error = True
+                        session.events.append(ev)
+                        session.updated_at = utc_now_iso()
+                        await self._broadcast(
+                            {"type": "agent_event", "session_id": session.id, "event": ev}
+                        )
+                        if ev["kind"] in {"tool_call", "error", "attention", "assistant"}:
+                            broadcast_summary = True
+                if broadcast_summary:
+                    await self._broadcast({"type": "agent_sessions_updated"})
+
             async def _tail_agy_transcript() -> None:
                 """Poll ``transcript.jsonl`` mid-turn so agy tool calls and reasoning stream live.
 
@@ -698,60 +760,13 @@ class AgentManager:
                 final ``result`` line on stdout, while writing step-by-step tool calls, thoughts,
                 and errors directly to ``transcript.jsonl`` as they happen.
                 """
-                seen_lines = baseline_lines
-                transcript_path: Path | None = None
                 while True:
                     await asyncio.sleep(1.25)
-                    if not session.conversation_id:
-                        continue
-                    if transcript_path is None:
-                        transcript_path = self._find_agy_transcript_path(session.conversation_id)
-                        if transcript_path is None:
-                            continue
-                    try:
-                        lines = await asyncio.to_thread(
-                            lambda p=transcript_path: p.read_text(
-                                encoding="utf-8-sig", errors="replace"
-                            ).splitlines()
-                        )
-                    except OSError:
-                        continue
-                    if len(lines) <= seen_lines:
-                        continue
-                    new_lines = lines[seen_lines:]
-                    seen_lines = len(lines)
-                    broadcast_summary = False
-                    for raw in new_lines:
-                        if not raw.strip():
-                            continue
-                        try:
-                            entry = json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(entry, dict):
-                            continue
-                        etype = str(entry.get("type") or "").upper()
-                        if etype in {"USER_INPUT", "SYSTEM_MESSAGE"}:
-                            continue
-                        if etype == "PLANNER_RESPONSE":
-                            _accumulate_transcript_usage(session.usage, entry)
-                        parsed = _parse_agy_transcript_entry(entry)
-                        for ev in parsed:
-                            if ev["kind"] == "user":
-                                continue
-                            session.events.append(ev)
-                            session.updated_at = utc_now_iso()
-                            await self._broadcast(
-                                {"type": "agent_event", "session_id": session.id, "event": ev}
-                            )
-                            if ev["kind"] in {"tool_call", "error", "assistant"}:
-                                broadcast_summary = True
-                    if broadcast_summary:
-                        await self._broadcast({"type": "agent_sessions_updated"})
+                    await _drain_agy_transcript()
 
             async def _read_stdout() -> None:
                 """Parse NDJSON lines from stdout incrementally and broadcast live events."""
-                nonlocal saw_result_event
+                nonlocal saw_result_event, saw_turn_error
                 assert proc.stdout is not None
                 while True:
                     raw = await proc.stdout.readline()
@@ -764,6 +779,8 @@ class AgentManager:
                     if attention:
                         session.needs_attention = True
                     for ev in parsed_events:
+                        if ev["kind"] == "error":
+                            saw_turn_error = True
                         if ev["kind"] == "result":
                             saw_result_event = True
                             meta = ev.get("meta")
@@ -807,6 +824,11 @@ class AgentManager:
                 tail_task = None
             rc = await proc.wait()
 
+            # Flush any final transcript lines written right before the subprocess exited
+            # (such as permission denials or final tool errors).
+            if session.provider == "agy":
+                await _drain_agy_transcript()
+
             if rc != 0:
                 err_msg = "".join(stderr_chunks).strip() or f"{session.provider} exited with status {rc}"
                 session.status = "error"
@@ -816,13 +838,14 @@ class AgentManager:
                 session.events.append(ev)
                 await self._broadcast({"type": "agent_event", "session_id": session.id, "event": ev})
             else:
+                turn_events = session.events[turn_start_ev_count:]
                 if session.needs_attention:
                     session.status = "waiting_input"
                 else:
                     last_text = next(
                         (
                             str(e.get("text", "")).strip()
-                            for e in reversed(session.events)
+                            for e in reversed(turn_events)
                             if e["kind"] in {"assistant", "result"}
                         ),
                         "",
@@ -830,14 +853,33 @@ class AgentManager:
                     if last_text.endswith("?"):
                         session.status = "waiting_input"
                         session.needs_attention = True
-                    else:
-                        session.status = "idle"
-                        if not saw_result_event and not last_text:
-                            ev = {"kind": "system", "text": "Turn completed.", "ts": utc_now_iso()}
+                    elif not saw_result_event and not last_text:
+                        stderr_msg = "".join(stderr_chunks).strip()
+                        if saw_turn_error:
+                            session.status = "error"
+                            session.needs_attention = True
+                        elif stderr_msg:
+                            session.status = "error"
+                            session.error = stderr_msg
+                            session.needs_attention = True
+                            ev = {"kind": "error", "text": stderr_msg[:2000], "ts": utc_now_iso()}
                             session.events.append(ev)
                             await self._broadcast(
                                 {"type": "agent_event", "session_id": session.id, "event": ev}
                             )
+                        else:
+                            session.status = "idle"
+                            ev = {
+                                "kind": "system",
+                                "text": "Turn ended without a final response (no errors reported).",
+                                "ts": utc_now_iso(),
+                            }
+                            session.events.append(ev)
+                            await self._broadcast(
+                                {"type": "agent_event", "session_id": session.id, "event": ev}
+                            )
+                    else:
+                        session.status = "idle"
 
         except asyncio.CancelledError:
             session.status = "stopped"
@@ -1175,6 +1217,24 @@ def _compact_snippet(text: str, max_len: int = 160) -> str:
     return collapsed[: max_len - 1].rstrip() + "…"
 
 
+def _format_permission_denial(raw_err: str) -> str | None:
+    """Detect Antigravity permission-denial errors and return an actionable browser notice."""
+    lower = raw_err.lower()
+    if "permission check failed" not in lower and "user denied permission" not in lower:
+        return None
+    match = _PERMISSION_DENIED_CMD_RE.search(raw_err)
+    if match:
+        cmd_preview = _compact_snippet(match.group(1).splitlines()[0], 110)
+        return (
+            f"Permission required for command `{cmd_preview}` — browser mode cannot prompt for "
+            f"interactive approval. Run it in your terminal or allow it in ~/.gemini/antigravity-cli/settings.json."
+        )
+    return (
+        f"Permission required: {_compact_snippet(raw_err, 180)} — browser mode cannot prompt for "
+        f"interactive approval. Approve/run it from your terminal."
+    )
+
+
 def _format_tool_call_summary(tool_calls: list[Any], *, active: bool = False) -> str:
     """Build a concise progress summary string from Antigravity ``tool_calls`` metadata."""
     names: list[str] = []
@@ -1235,12 +1295,16 @@ def _parse_agy_transcript_entry(entry: dict[str, Any]) -> list[dict[str, Any]]:
         return events
 
     if etype == "GENERIC":
-        raw_text = _extract_transcript_text(entry)
+        raw_text = _extract_transcript_text(entry) or str(entry.get("error") or "").strip()
         cleaned = _clean_generic_tool_output(raw_text)
         if not cleaned:
             return events
         if status == "ERROR":
-            events.append({"kind": "error", "text": cleaned[:2000], "ts": ts})
+            perm_msg = _format_permission_denial(cleaned)
+            if perm_msg:
+                events.append({"kind": "attention", "text": perm_msg, "ts": ts})
+            else:
+                events.append({"kind": "error", "text": cleaned[:2000], "ts": ts})
         else:
             events.append({"kind": "tool_result", "name": "tool", "text": cleaned[:2000], "ts": ts})
         return events
@@ -1347,7 +1411,12 @@ def _summarize_agy_transcript(
         elif lm_status == "RUNNING" and is_recent:
             status = "running"
         elif lm_status == "ERROR":
-            status = "error"
+            lm_err = str(last_meaningful.get("error") or lm_text or "")
+            if _format_permission_denial(lm_err):
+                needs_attention = True
+                status = "waiting_input"
+            else:
+                status = "error"
         elif lm_type == "USER_INPUT" or lm_role in {"user", "human"}:
             status = "running" if is_recent else "idle"
         elif lm_type == "PLANNER_RESPONSE" or lm_role in {"assistant", "model"}:
@@ -1360,9 +1429,17 @@ def _summarize_agy_transcript(
             # A tool just returned; if written recently, the model is likely generating the next step.
             status = "running" if is_recent else "idle"
 
+    if last_meaningful is not None and str(last_meaningful.get("status") or "").upper() == "ERROR":
+        lm_err = str(last_meaningful.get("error") or _extract_transcript_text(last_meaningful) or "")
+        perm_msg = _format_permission_denial(lm_err)
+        if perm_msg:
+            last_preview = _compact_snippet(perm_msg, 160)
+
     # Extract a human-useful progress preview (preferring assistant replies or tool calls over
     # raw GENERIC tool stdout timestamps).
     for entry in reversed(entries[-25:]):
+        if last_preview:
+            break
         etype = str(entry.get("type") or "").upper()
         role = str(entry.get("role") or "").lower()
         if etype == "SYSTEM_MESSAGE":

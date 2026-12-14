@@ -1647,3 +1647,61 @@ def test_agent_quota_usage_endpoint_and_midturn_transcript_tail(tmp_path: Path) 
         assert sess.turn_started_at is None
 
     asyncio.run(_run())
+
+
+def test_agent_permission_denial_surfaces_attention_banner_on_fast_exit(tmp_path: Path) -> None:
+    """Verify headless permission denials in transcript.jsonl surface clearly instead of 'Turn completed.'."""
+    brain_dir = tmp_path / "brain"
+    conv_id = "conv-perm-denied"
+    log_dir = brain_dir / conv_id / ".system_generated" / "logs"
+    log_dir.mkdir(parents=True)
+    transcript = log_dir / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    # Fake agy exits 0 quickly after recording a GENERIC ERROR with `"error": "permission check failed..."`
+    # and no final `result` text on stdout (matching headless `git push` denial).
+    fake_script = tmp_path / "fake_agy_denied.py"
+    fake_script.write_text(
+        "import json, pathlib, sys\n"
+        "print(json.dumps({'type': 'init', 'conversation_id': 'conv-perm-denied'}), flush=True)\n"
+        f"tp = pathlib.Path({str(transcript)!r})\n"
+        "tp.write_text(json.dumps({'step_index': 2, 'type': 'GENERIC', 'status': 'ERROR', "
+        "'error': 'permission check failed for unsandboxed \"git push\": user denied permission'}) + '\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        fake_agy = tmp_path / "fake_agy_denied.bat"
+        fake_agy.write_text(f'@echo off\r\n"{sys.executable}" "{fake_script}" %*\r\n', encoding="utf-8")
+    else:
+        fake_agy = tmp_path / "fake_agy_denied"
+        fake_agy.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_script}" "$@"\n', encoding="utf-8")
+        fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    async def _noop(_ev: dict) -> None:
+        pass
+
+    async def _run() -> None:
+        mgr = AgentManager(
+            tmp_path,
+            _noop,
+            agy_binary=str(fake_agy),
+            brain_dir=brain_dir,
+            codex_sessions_dir=tmp_path / "no_codex",
+        )
+        sess = await mgr.start_session(prompt="Push to GitHub", cwd=str(tmp_path))
+        assert sess._task is not None
+        await sess._task
+        assert sess.status == "waiting_input"
+        assert sess.needs_attention is True
+        attention_evs = [e for e in sess.events if e["kind"] == "attention"]
+        assert len(attention_evs) == 1
+        assert "git push" in attention_evs[0]["text"]
+        assert not any("Turn completed." in str(e.get("text", "")) for e in sess.events)
+
+        # External transcript scanner also flags the session as waiting_input with a clear preview.
+        ext = await mgr.list_external_sessions()
+        assert ext[0]["status"] == "waiting_input"
+        assert ext[0]["needs_attention"] is True
+        assert "git push" in ext[0]["preview"]
+
+    asyncio.run(_run())
