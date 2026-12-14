@@ -739,6 +739,16 @@ class AgentManager:
                     for ev in parsed:
                         if ev["kind"] == "user":
                             continue
+                        if ev["kind"] == "assistant":
+                            # Avoid duplicating a final reply that stdout already emitted as `result`
+                            # (or an identical assistant block already drained in this turn).
+                            ev_text = str(ev.get("text") or "").strip()
+                            if ev_text and any(
+                                e["kind"] in {"assistant", "result"}
+                                and str(e.get("text") or "").strip() == ev_text
+                                for e in session.events[turn_start_ev_count:]
+                            ):
+                                continue
                         if ev["kind"] == "attention":
                             session.needs_attention = True
                         elif ev["kind"] == "error":

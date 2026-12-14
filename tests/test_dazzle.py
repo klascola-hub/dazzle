@@ -1705,3 +1705,55 @@ def test_agent_permission_denial_surfaces_attention_banner_on_fast_exit(tmp_path
         assert "git push" in ext[0]["preview"]
 
     asyncio.run(_run())
+
+
+def test_agent_deduplicates_reply_when_stdout_result_beats_transcript_drain(tmp_path: Path) -> None:
+    """Verify final reply is not duplicated when stdout emits `result` before final transcript drain."""
+    brain_dir = tmp_path / "brain"
+    conv_id = "conv-dedup-race"
+    log_dir = brain_dir / conv_id / ".system_generated" / "logs"
+    log_dir.mkdir(parents=True)
+    transcript = log_dir / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    # Fast-exiting fake agy writes the same final response to both stdout (`result`) and
+    # transcript.jsonl (`PLANNER_RESPONSE`) so stdout finishes before the 1.25s tailer wakes up.
+    fake_script = tmp_path / "fake_agy_dedup.py"
+    fake_script.write_text(
+        "import json, pathlib, sys\n"
+        "reply = 'Awesome—everything is synced cleanly!'\n"
+        "print(json.dumps({'type': 'init', 'conversation_id': 'conv-dedup-race'}), flush=True)\n"
+        f"tp = pathlib.Path({str(transcript)!r})\n"
+        "tp.write_text(json.dumps({'step_index': 1, 'type': 'PLANNER_RESPONSE', 'status': 'DONE', "
+        "'content': reply}) + '\\n', encoding='utf-8')\n"
+        "print(json.dumps({'type': 'result', 'result': {'conversation_id': 'conv-dedup-race', "
+        "'status': 'SUCCESS', 'response': reply, 'num_turns': 1}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        fake_agy = tmp_path / "fake_agy_dedup.bat"
+        fake_agy.write_text(f'@echo off\r\n"{sys.executable}" "{fake_script}" %*\r\n', encoding="utf-8")
+    else:
+        fake_agy = tmp_path / "fake_agy_dedup"
+        fake_agy.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_script}" "$@"\n', encoding="utf-8")
+        fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    async def _noop(_ev: dict) -> None:
+        pass
+
+    async def _run() -> None:
+        mgr = AgentManager(
+            tmp_path,
+            _noop,
+            agy_binary=str(fake_agy),
+            brain_dir=brain_dir,
+            codex_sessions_dir=tmp_path / "no_codex",
+        )
+        sess = await mgr.start_session(prompt="Say hello", cwd=str(tmp_path))
+        assert sess._task is not None
+        await sess._task
+        replies = [e for e in sess.events if e["kind"] in {"assistant", "result"}]
+        assert len(replies) == 1
+        assert replies[0]["text"] == "Awesome—everything is synced cleanly!"
+
+    asyncio.run(_run())
