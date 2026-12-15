@@ -50,31 +50,53 @@ Then open `http://127.0.0.1:8000` in your browser.
 
 ## Google Workspace & Google Tasks Setup
 
-1. Create an OAuth 2.0 **Desktop App** client in Google Cloud Console (enable Tasks, Docs, Sheets, and Drive APIs) and download `client_secret.json`.
-2. Run the one-time OAuth setup helper (saves tokens locally to `.dazzle/google_token.json`, automatically refreshed on expiry):
+1. Create an OAuth 2.0 **Desktop App** client in Google Cloud Console (enable only the APIs you need: Tasks, Docs, Sheets, and/or Drive) and download `client_secret.json`.
+2. Run the one-time OAuth setup helper. By default, `--google-auth` requests **only** the `tasks` scope (least privilege); pass `--google-scopes` to include `docs`, `sheets`, or `drive` (which uses metadata-only `drive.metadata.readonly`), or `all`:
    ```bash
-   # Linux / macOS
+   # Linux / macOS — Google Tasks only (default)
    .venv/bin/dazzle --google-auth --client-secret path/to/client_secret.json
 
+   # Linux / macOS — Tasks + Docs + Sheets + Drive metadata
+   .venv/bin/dazzle --google-auth --client-secret path/to/client_secret.json --google-scopes tasks,docs,sheets,drive
+
    # Windows
-   .venv\Scripts\dazzle --google-auth --client-secret path\to\client_secret.json
+   .venv\Scripts\dazzle --google-auth --client-secret path\to\client_secret.json --google-scopes tasks,docs
    ```
-3. Uncomment the `google_tasks`, `google_sheet`, `google_doc`, or `google_drive` examples in `dashboard.yaml`.
+   Tokens are saved atomically to `.dazzle/google_token.json` (`0700` dir / `0600` file on Linux/macOS; on Windows keep Dazzle under your user profile—`scripts\setup_windows.ps1` restricts `.dazzle` ACLs). Inline `access_token` keys in `dashboard.yaml` are rejected (use `DAZZLE_GOOGLE_ACCESS_TOKEN` in `.env` for CI/testing).
+3. **Upgrading from an older version:** Re-run `dazzle --google-auth` (with your desired `--google-scopes`) so Google replaces any older `drive.readonly` token with the narrower `drive.metadata.readonly` scope.
+4. **Revoking / signing out:** Revoke the refresh token with Google and delete `.dazzle/google_token.json`:
+   ```bash
+   .venv/bin/dazzle --google-revoke
+   ```
+5. Uncomment the `google_tasks`, `google_sheet`, `google_doc`, or `google_drive` examples in `dashboard.yaml`.
 
 ## Home-Network Hosting & Remote Access (Optional)
 
-By default, Dazzle binds privately to `127.0.0.1` with no login required (ideal for a local workstation). To run Dazzle on a Linux server and access it from other devices on your home LAN:
+By default, Dazzle binds privately to `127.0.0.1` with no login required and rejects requests whose `Host` header is not a loopback address (`localhost`, `127.0.0.1`, `[::1]`). To run Dazzle on a server and access it from other devices on your home LAN:
 
 1. Create a `.env` file next to `dashboard.yaml`:
    ```env
    DAZZLE_PASSWORD=choose-a-strong-password
    ```
-2. Set `network_access: true` under `server:` in `dashboard.yaml` (you can also customize `port`, default `8000`, or override via `--host` / `--port`).
+2. Set `network_access: true` and list your server's static LAN IP (and/or future Tailscale hostname) in `server.allowed_hosts` in `dashboard.yaml`:
+   ```yaml
+   server:
+     title: Dazzle
+     port: 8000
+     network_access: true
+     allowed_hosts:
+       - "192.168.1.50"            # Your server's static LAN IP (what you type in the browser)
+       - "my-server.tailnet.ts.net" # Optional: Tailscale hostname (wildcards like "*.ts.net" also work)
+     db_path: .dazzle/cache.db
+   ```
+   *(Localhost is always allowed automatically. If your server does not have a static IP and you want to opt out of `Host` validation, you may explicitly set `allowed_hosts: ["*"]`.)*
 3. Start Dazzle (omitting `--open` on a headless server):
    ```bash
    .venv/bin/dazzle --config dashboard.yaml
    ```
-   Dazzle binds `0.0.0.0` (refusing to start if no password is configured) and protects all routes and WebSockets with an `HttpOnly` signed session cookie and `/login` screen. Open `http://<server-ip>:8000` from another device on your LAN (ensure port `8000` is allowed by your firewall if enabled).
+   Dazzle binds `0.0.0.0` (refusing to start if either `DAZZLE_PASSWORD` or `server.allowed_hosts` is missing) and protects all routes and WebSockets with an `HttpOnly` signed session cookie, `/login` screen, `Host`/WebSocket `Origin` validation, and `Content-Security-Policy` headers. Open `http://<server-ip>:8000` from another device on your LAN (ensure port `8000` is allowed by your firewall if enabled).
+
+> **Note for scripts calling Dazzle's write APIs:** State-changing `/api/*` endpoints (`POST`, `PUT`, `PATCH`, `DELETE`, except `/api/auth/login`) require the header `X-Dazzle: 1` as a CSRF guard. The Dazzle web UI sends this automatically; include `-H "X-Dazzle: 1"` when calling write endpoints from `curl` or external scripts.
 
 > **Accessing remotely outside your LAN:** Dazzle serves plain HTTP directly. For remote access over the internet, keep it behind an encrypted tunnel or proxy — for example, **Tailscale / WireGuard**, **SSH port forwarding** (`ssh -L 8000:127.0.0.1:8000 user@your-server`, which works even with `network_access: false`), or a reverse proxy with HTTPS (such as Caddy or Nginx).
 

@@ -45,6 +45,17 @@ $installSpec = if ($Extras) { ".[$Extras]" } else { "." }
 Write-Host "[Dazzle] Installing Dazzle ($installSpec)..." -ForegroundColor Cyan
 & $venvPy -m pip install -e $installSpec
 
+# Create .dazzle with owner-only NTFS ACLs so OAuth tokens and session secrets are restricted to the current user.
+$dazzleDir = Join-Path $RepoRoot ".dazzle"
+if (-not (Test-Path $dazzleDir)) {
+    New-Item -ItemType Directory -Path $dazzleDir | Out-Null
+}
+try {
+    & icacls $dazzleDir /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null
+} catch {
+    Write-Warning "Could not tighten ACLs on $dazzleDir (continuing)."
+}
+
 if ($CreateShortcut) {
     $desktop = [Environment]::GetFolderPath("Desktop")
     $shortcutPath = Join-Path $desktop "Dazzle Dashboard.lnk"
