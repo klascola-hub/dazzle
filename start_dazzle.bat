@@ -41,7 +41,7 @@ if not exist "%VENV_DAZZLE%" (
 )
 
 echo [Dazzle] Starting dashboard...
-"%VENV_DAZZLE%" --config dashboard.yaml --open %*
+"%VENV_DAZZLE%" --config dashboard.local.yaml --open %*
 if %errorlevel% neq 0 (
     echo.
     echo [Dazzle] Exited with code %errorlevel%.

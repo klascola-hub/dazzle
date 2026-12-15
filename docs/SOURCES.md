@@ -511,6 +511,27 @@ def build_my_chart(data: Any, visual: dict[str, Any]) -> go.Figure | dict[str, A
 
 > **Passing options & lists from YAML:** Keep `python_chart:` strictly as `path/to/file.py:function_name` (do not append arguments to that line). Put options as normal YAML `key: value` pairs under `visual:`, and use standard YAML list syntax (`[NVDA, MSFT]` or `- NVDA` lines) so Python receives a real `list`. Note that unset built-in visual fields still exist in `visual` with `None` as their default value, so prefer `visual.get("y_title") or "Default Title"` for built-in keys.
 
+#### Personal plugins (not committed)
+
+Keep user-specific Python sources, transforms, charts, and their tests under
+`local/`, which is gitignored. Shared examples remain in `plugins/`.
+Reference personal plugins from the already-ignored `dashboard.local.yaml`:
+
+```yaml
+- title: My Custom Chart
+  source: my_source
+  visual:
+    type: chart
+    python_chart: local/plugins/my_chart.py:build_chart
+```
+
+Plugin paths resolve relative to the dashboard YAML file, so no loader changes
+are needed. Personal tests can live in `local/tests/`; run them explicitly with
+`python -m pytest local/tests` (the default shared suite only collects `tests/`).
+Keep `.dazzle/` for runtime caches, not personal source code. Ignored files are
+not backed up by Git; back them up separately. Ignore rules do not untrack files
+that were already committed.
+
 **Example `dashboard.yaml`:**
 
 ```yaml

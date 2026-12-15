@@ -30,6 +30,7 @@ token.json
 
 # Machine-specific local dashboard overrides
 dashboard.local.yaml
+local/
 
 # Editor & OS files
 .vscode/
