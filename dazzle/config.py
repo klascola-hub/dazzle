@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import yaml
 from dotenv import load_dotenv
@@ -34,13 +34,46 @@ def parse_duration(value: str | int | float | None) -> float | None:
     return amount * _DURATION_MULTIPLIERS[unit]
 
 
-def expand_env_vars(value: Any) -> Any:
-    """Recursively expand ${VAR} and ${VAR:-default} placeholders in loaded YAML."""
+# Sensitive environment variables blocked from expansion inside /api/config/test-source
+# so preview requests cannot exfiltrate Google OAuth or dashboard login secrets.
+_SENSITIVE_ENV_EXACT: frozenset[str] = frozenset({"DAZZLE_PASSWORD"})
+_SENSITIVE_ENV_PREFIXES: tuple[str, ...] = ("GOOGLE_", "DAZZLE_GOOGLE_")
+
+
+def is_sensitive_env_var(var_name: str) -> bool:
+    """Return ``True`` if *var_name* holds Google OAuth or Dazzle auth credentials.
+
+    Used to prevent ``/api/config/test-source`` preview requests from expanding and
+    potentially exfiltrating sensitive environment variables to an external endpoint.
+    """
+    upper = var_name.upper()
+    return upper in _SENSITIVE_ENV_EXACT or upper.startswith(_SENSITIVE_ENV_PREFIXES)
+
+
+def expand_env_vars(
+    value: Any,
+    *,
+    blocked_var_predicate: Callable[[str], bool] | None = None,
+) -> Any:
+    """Recursively expand ${VAR} and ${VAR:-default} placeholders in loaded YAML.
+
+    Args:
+        value: Arbitrary parsed YAML structure (str, list, dict, or scalar).
+        blocked_var_predicate: Optional predicate returning ``True`` for env var names
+            that must be rejected rather than expanded (raises ``ValueError``).
+
+    Returns:
+        Copy of *value* with allowed ``${VAR}`` placeholders expanded from ``os.environ``.
+    """
     if isinstance(value, str):
         def _replace(match: re.Match[str]) -> str:
             """Substitute a single ${VAR} or ${VAR:-default} regex match from os.environ."""
             var_name = match.group(1)
             default = match.group(2)
+            if blocked_var_predicate is not None and blocked_var_predicate(var_name):
+                raise ValueError(
+                    f"Environment variable '${{{var_name}}}' is restricted and cannot be expanded in test-source requests."
+                )
             env_val = os.environ.get(var_name)
             if env_val is not None:
                 return env_val
@@ -48,9 +81,12 @@ def expand_env_vars(value: Any) -> Any:
 
         return _ENV_PATTERN.sub(_replace, value)
     if isinstance(value, list):
-        return [expand_env_vars(item) for item in value]
+        return [expand_env_vars(item, blocked_var_predicate=blocked_var_predicate) for item in value]
     if isinstance(value, dict):
-        return {k: expand_env_vars(v) for k, v in value.items()}
+        return {
+            k: expand_env_vars(v, blocked_var_predicate=blocked_var_predicate)
+            for k, v in value.items()
+        }
     return value
 
 
@@ -62,20 +98,96 @@ def resolve_path(raw_path: str | Path, base_dir: Path) -> Path:
     return (base_dir / expanded).resolve()
 
 
+def _normalize_host_entry(raw: str) -> str:
+    """Normalize a single ``server.allowed_hosts`` entry for Starlette TrustedHostMiddleware.
+
+    Strips whitespace, lowercases hostnames, wraps bare IPv6 literals (such as ``::1``)
+    in square brackets, and validates wildcard syntax (only ``*`` or ``*.domain``).
+
+    Args:
+        raw: Raw hostname, IP address, or wildcard pattern from config/CLI.
+
+    Returns:
+        Normalized host pattern accepted by ``TrustedHostMiddleware``.
+
+    Raises:
+        ValueError: If the entry is empty or uses an unsupported wildcard pattern.
+    """
+    entry = raw.strip().lower()
+    if not entry:
+        raise ValueError("server.allowed_hosts entries cannot be empty.")
+    if entry == "*":
+        return "*"
+    if "*" in entry:
+        if not entry.startswith("*.") or "*" in entry[1:]:
+            raise ValueError(
+                f"Invalid server.allowed_hosts pattern '{raw}'. Use exact hostnames/IPs, '*', or '*.example.com'."
+            )
+        return entry
+    # Wrap bare IPv6 literals like '::1' so they match Starlette's parse_host_header('[::1]:8000').
+    if ":" in entry and not (entry.startswith("[") and entry.endswith("]")):
+        return f"[{entry}]"
+    return entry
+
+
 class ServerConfig(BaseModel):
-    """HTTP server binding, title, storage, and optional LAN authentication settings."""
+    """HTTP server binding, title, storage, Host allowlist, and optional LAN authentication settings."""
 
     title: str = "Dazzle"
     host: str = "127.0.0.1"
     port: int = 8000
     network_access: bool = False
     password: str | None = None
+    allowed_hosts: list[str] = Field(default_factory=list)
     db_path: str = ".dazzle/cache.db"
 
     @property
     def effective_host(self) -> str:
         """Return ``0.0.0.0`` when home-network access is enabled, otherwise ``self.host``."""
         return "0.0.0.0" if self.network_access else self.host
+
+    def effective_allowed_hosts(self, *, extra_hosts: list[str] | None = None) -> list[str]:
+        """Compute the validated list of allowed HTTP ``Host`` header values.
+
+        Always includes loopback addresses (``127.0.0.1``, ``localhost``, ``[::1]``)
+        plus any non-wildcard ``server.host``. When ``network_access: true``, requires
+        ``server.allowed_hosts`` to be configured explicitly (or ``["*"]`` as an
+        explicit opt-out).
+
+        Args:
+            extra_hosts: Optional additional hostnames (e.g. from ``--host`` CLI override).
+
+        Returns:
+            Deduplicated list of normalized host patterns (or ``["*"]`` if wildcarded).
+
+        Raises:
+            ValueError: If ``network_access: true`` and ``allowed_hosts`` is empty,
+                or if any entry has invalid wildcard syntax.
+        """
+        configured = [_normalize_host_entry(h) for h in self.allowed_hosts]
+        extras = [
+            _normalize_host_entry(h)
+            for h in (extra_hosts or [])
+            if h and h.strip() not in {"0.0.0.0", "::", "[::]"}
+        ]
+        if self.network_access and not configured:
+            raise ValueError(
+                "server.network_access is true, but server.allowed_hosts is not set. "
+                "Add your server's LAN IP or hostname to server.allowed_hosts in dashboard.yaml "
+                "(e.g. allowed_hosts: ['192.168.1.50']), or set allowed_hosts: ['*'] to opt out."
+            )
+        if "*" in configured or "*" in extras:
+            return ["*"]
+
+        allowed: list[str] = ["127.0.0.1", "localhost", "[::1]"]
+        if self.host and self.host.strip() not in {"0.0.0.0", "::", "[::]"}:
+            norm_host = _normalize_host_entry(self.host)
+            if norm_host not in allowed:
+                allowed.append(norm_host)
+        for item in (*configured, *extras):
+            if item not in allowed:
+                allowed.append(item)
+        return allowed
 
 
 class SourceConfig(BaseModel):

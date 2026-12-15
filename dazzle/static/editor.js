@@ -173,9 +173,10 @@
     }, 3200);
   }
 
-  /** Perform a JSON fetch request, redirecting on 401 and throwing descriptive errors. */
+  /** Perform a JSON fetch request with the X-Dazzle CSRF header, redirecting on 401. */
   async function apiJson(url, options = {}) {
-    const resp = await fetch(url, options);
+    const headers = { "X-Dazzle": "1", ...(options.headers || {}) };
+    const resp = await fetch(url, { ...options, headers });
     if (resp.status === 401) {
       location.href = "/login";
       throw new Error("Authentication required");

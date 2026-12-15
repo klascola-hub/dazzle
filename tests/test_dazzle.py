@@ -33,6 +33,28 @@ from dazzle.store import DashboardStore
 from dazzle.yaml_editor import atomic_write_text, read_raw_yaml_file, update_dashboard_yaml
 
 
+class _LocalTestClient(TestClient):
+    """TestClient subclass that resolves relative WebSocket URLs against ``self.base_url``."""
+
+    def websocket_connect(self, url: str, subprotocols=None, **kwargs):
+        """Connect to *url*, using ``self.base_url`` host instead of Starlette's ``testserver``."""
+        if url.startswith("/"):
+            ws_base = str(self.base_url).replace("http://", "ws://", 1).replace("https://", "wss://", 1).rstrip("/")
+            url = f"{ws_base}{url}"
+        return super().websocket_connect(url, subprotocols=subprotocols, **kwargs)
+
+
+def _make_client(
+    app,
+    *,
+    base_url: str = "http://127.0.0.1:8000",
+    csrf: bool = True,
+) -> TestClient:
+    """Create a FastAPI TestClient using an allowed localhost Host and optional X-Dazzle header."""
+    headers = {"X-Dazzle": "1"} if csrf else {}
+    return _LocalTestClient(app, base_url=base_url, headers=headers)
+
+
 def test_parse_duration() -> None:
     assert parse_duration("30s") == 30.0
     assert parse_duration("5m") == 300.0
@@ -450,7 +472,7 @@ def test_fastapi_app_end_to_end(tmp_path: Path) -> None:
     cfg_path.write_text(isolated_cfg, encoding="utf-8")
 
     app = create_app(cfg_path)
-    with TestClient(app) as client:
+    with _make_client(app) as client:
         # Homepage & offline bundled plotly.js
         home = client.get("/")
         assert home.status_code == 200
@@ -605,7 +627,7 @@ def test_agent_manager_graceful_degradation_streaming_and_transcripts(
         encoding="utf-8",
     )
     app = create_app(cfg_file)
-    with TestClient(app) as client:
+    with _make_client(app) as client:
         st = client.get("/api/agent/status?include_external=false").json()
         assert st["available"] is False
         assert st["providers"]["agy"]["available"] is False
@@ -982,6 +1004,7 @@ def test_network_hosting_password_auth(tmp_path: Path, monkeypatch: pytest.Monke
 server:
   title: Home Dazzle
   network_access: true
+  allowed_hosts: [127.0.0.1]
   db_path: .dazzle/cache.db
 sources: {}
 tabs:
@@ -1002,7 +1025,7 @@ tabs:
     (tmp_path / ".env").write_text("DAZZLE_PASSWORD=super-secret-lan-pw\n", encoding="utf-8")
     try:
         app = create_app(cfg_file)
-        with TestClient(app) as client:
+        with _make_client(app) as client:
             # Unauthenticated browser request redirects to /login
             r_home = client.get("/", follow_redirects=False)
             assert r_home.status_code == 303
@@ -1067,7 +1090,7 @@ tabs:
     )
     app = create_app(cfg_file)
     server = _DazzleServer(uvicorn.Config(app), app.state.engine)
-    with TestClient(app) as client:
+    with _make_client(app) as client:
         with client.websocket_connect("/ws") as ws:
             assert ws.receive_json() == {"type": "connected"}
             server.handle_exit(signal.SIGINT, None)
@@ -1211,7 +1234,7 @@ tabs:
     )
 
     app = create_app(cfg_file)
-    with TestClient(app) as client:
+    with _make_client(app) as client:
         # Static editor assets & HTML hook
         html_resp = client.get("/")
         assert html_resp.status_code == 200
@@ -1299,6 +1322,7 @@ def test_visual_editor_protected_in_network_mode(
 server:
   title: Locked Editor
   network_access: true
+  allowed_hosts: [127.0.0.1]
   db_path: cache.db
 sources: {}
 tabs:
@@ -1312,7 +1336,7 @@ tabs:
     )
     app = create_app(cfg_file)
     try:
-        with TestClient(app) as client:
+        with _make_client(app) as client:
             assert client.get("/api/config/editor").status_code == 401
             assert client.put("/api/config/editor", json={"tabs": []}).status_code == 401
             assert client.put("/api/config/raw", json={"raw_yaml": "server: {}"}).status_code == 401
@@ -1367,7 +1391,7 @@ tabs:
     )
 
     app = create_app(cfg_file)
-    with TestClient(app) as client:
+    with _make_client(app) as client:
         assert fetch_counts["s1"] == 1
         assert fetch_counts["s2"] == 0
 
@@ -1502,7 +1526,7 @@ def test_agy_cli_transcript_parsing_multi_dir_and_external_detail_api(
     app.state.engine.agent_manager._brain_dirs = [cli_brain, legacy_brain]
     app.state.engine.agent_manager._codex_sessions_dir = tmp_path / "no_codex"
 
-    with TestClient(app) as client:
+    with _make_client(app) as client:
         st = client.get("/api/agent/status?include_external=true").json()
         ext = st["external_sessions"]
         assert [s["id"] for s in ext] == ["conv-cli-active", "conv-legacy-old"]
@@ -1608,7 +1632,7 @@ def test_agent_quota_usage_endpoint_and_midturn_transcript_tail(tmp_path: Path) 
     app.state.engine.agent_manager._explicit_binaries["agy"] = str(fake_agy)
     app.state.engine.agent_manager._brain_dirs = [brain_dir]
 
-    with TestClient(app) as client:
+    with _make_client(app) as client:
         # 1. Account quota endpoint parses `command.data.groups` into clean bar-chart buckets.
         q = client.get("/api/agent/usage?refresh=true").json()
         assert q["available"] is True
@@ -1757,3 +1781,415 @@ def test_agent_deduplicates_reply_when_stdout_result_beats_transcript_drain(tmp_
         assert replies[0]["text"] == "Awesome—everything is synced cleanly!"
 
     asyncio.run(_run())
+
+
+def test_google_doc_and_markdown_html_sanitization_and_csp(tmp_path: Path) -> None:
+    """Verify Google Docs escape raw HTML, Markdown sanitizes unsafe markup, and CSP header is sent."""
+    from dazzle.sources.file import render_markdown_html
+    from dazzle.sources.google import _google_doc_to_markdown
+
+    doc_json = {
+        "body": {
+            "content": [
+                {
+                    "paragraph": {
+                        "elements": [
+                            {"textRun": {"content": "Hello <img src=x onerror=alert(1)> & <script>alert(2)</script>\n"}}
+                        ]
+                    }
+                },
+                {
+                    "table": {
+                        "tableRows": [
+                            {
+                                "tableCells": [
+                                    {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Header"}}]}}]}
+                                ]
+                            },
+                            {
+                                "tableCells": [
+                                    {
+                                        "content": [
+                                            {
+                                                "paragraph": {
+                                                    "elements": [
+                                                        {"textRun": {"content": "<svg onload=alert(3)>"}}
+                                                    ]
+                                                }
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                        ]
+                    }
+                },
+            ]
+        }
+    }
+    md_text = _google_doc_to_markdown(doc_json)
+    rendered = render_markdown_html(md_text)
+    assert "<img" not in rendered
+    assert "<script" not in rendered
+    assert "<svg" not in rendered
+    assert "&lt;img src=x onerror=alert(1)&gt;" in rendered
+    assert "&lt;script&gt;alert(2)&lt;/script&gt;" in rendered
+    assert "&lt;svg onload=alert(3)&gt;" in rendered
+
+    # Local Markdown files are also sanitized via nh3 (strips scripts, event handlers, javascript:/data: links).
+    md_file = tmp_path / "notes.md"
+    md_file.write_text(
+        "# Notes\n\n"
+        "<script>alert(1)</script>\n"
+        "<img src=\"x\" onerror=\"alert(2)\">\n"
+        "[bad](javascript:alert(3)) [data](data:text/html,hi) [good](https://example.com)\n",
+        encoding="utf-8",
+    )
+    md_payload = fetch_source(SourceConfig(type="markdown_file", path=str(md_file)), tmp_path)
+    doc_html = md_payload.data["documents"][0]["html"]
+    assert "<script" not in doc_html
+    assert "onerror" not in doc_html
+    assert "javascript:" not in doc_html
+    assert "data:text/html" not in doc_html
+    assert 'href="https://example.com"' in doc_html
+
+    # Plain-text fallback escapes HTML inside <pre>.
+    txt_file = tmp_path / "plain.txt"
+    txt_file.write_text("<script>alert(4)</script>", encoding="utf-8")
+    txt_payload = fetch_source(SourceConfig(type="file", path=str(txt_file)), tmp_path)
+    assert "<script>" not in txt_payload.data["documents"][0]["html"]
+    assert "&lt;script&gt;alert(4)&lt;/script&gt;" in txt_payload.data["documents"][0]["html"]
+
+    # Responses carry strict script-src 'self' CSP and nosniff headers.
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text("server:\n  title: CSP Test\nsources: {}\ntabs: []\n", encoding="utf-8")
+    app = create_app(cfg_file)
+    with _make_client(app) as client:
+        resp = client.get("/")
+        assert resp.status_code == 200
+        csp = resp.headers.get("content-security-policy", "")
+        assert "script-src 'self'" in csp
+        assert "object-src 'none'" in csp
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+
+
+def test_google_oauth_scope_parsing_and_least_privilege_defaults() -> None:
+    """Verify Google OAuth defaults to tasks only and uses drive.metadata.readonly for drive."""
+    from dazzle.sources.google import DEFAULT_GOOGLE_SCOPES, GOOGLE_SCOPE_ALIASES, parse_google_scopes
+
+    assert DEFAULT_GOOGLE_SCOPES == ["https://www.googleapis.com/auth/tasks"]
+    assert parse_google_scopes(None) == ["https://www.googleapis.com/auth/tasks"]
+    assert parse_google_scopes("drive") == ["https://www.googleapis.com/auth/drive.metadata.readonly"]
+    assert "https://www.googleapis.com/auth/drive.readonly" not in GOOGLE_SCOPE_ALIASES.values()
+
+    all_scopes = parse_google_scopes("all")
+    assert all_scopes == [
+        "https://www.googleapis.com/auth/tasks",
+        "https://www.googleapis.com/auth/documents.readonly",
+        "https://www.googleapis.com/auth/spreadsheets.readonly",
+        "https://www.googleapis.com/auth/drive.metadata.readonly",
+    ]
+    assert parse_google_scopes("tasks,docs,tasks") == [
+        "https://www.googleapis.com/auth/tasks",
+        "https://www.googleapis.com/auth/documents.readonly",
+    ]
+    assert parse_google_scopes("tasks_readonly,https://www.googleapis.com/auth/calendar.readonly") == [
+        "https://www.googleapis.com/auth/tasks.readonly",
+        "https://www.googleapis.com/auth/calendar.readonly",
+    ]
+    with pytest.raises(ValueError, match="Unknown Google scope"):
+        parse_google_scopes("bogus")
+
+
+def test_host_origin_and_csrf_protections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify TrustedHostMiddleware, WebSocket Origin validation, allowed_hosts, and X-Dazzle CSRF guard."""
+    # 1. Localhost mode rejects foreign Host headers (DNS rebinding), foreign WS Origins,
+    #    and mutating /api/* calls missing X-Dazzle: 1.
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text("server:\n  title: Host Guard\nsources: {}\ntabs: []\n", encoding="utf-8")
+    app = create_app(cfg_file)
+
+    with TestClient(app, base_url="http://evil.example:8000") as evil_client:
+        resp = evil_client.get("/api/dashboard")
+        assert resp.status_code == 400
+        assert "Invalid host header" in resp.text
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as no_csrf_client:
+        # Read endpoints do not require X-Dazzle.
+        assert no_csrf_client.get("/api/dashboard").status_code == 200
+        # Mutating /api/* endpoints require X-Dazzle: 1.
+        assert no_csrf_client.post("/api/refresh").status_code == 403
+        assert no_csrf_client.put("/api/config/raw", json={"raw_yaml": "server: {}"}).status_code == 403
+        # With X-Dazzle: 1, mutating call succeeds.
+        assert no_csrf_client.post("/api/refresh", headers={"X-Dazzle": "1"}).status_code == 200
+
+        # WebSocket accepts matching localhost Origin and rejects foreign Origin.
+        with no_csrf_client.websocket_connect("ws://127.0.0.1:8000/ws", headers={"Origin": "http://127.0.0.1:8000"}) as ws:
+            assert ws.receive_json() == {"type": "connected"}
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with no_csrf_client.websocket_connect("ws://127.0.0.1:8000/ws", headers={"Origin": "http://evil.example"}):
+                pass
+        assert exc_info.value.code == 4403
+
+    # 2. LAN mode requires server.allowed_hosts to be configured explicitly.
+    monkeypatch.setenv("DAZZLE_PASSWORD", "lan-host-pw")
+    lan_missing = tmp_path / "lan_missing.yaml"
+    lan_missing.write_text(
+        "server:\n  network_access: true\n  db_path: lan1.db\nsources: {}\ntabs: []\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="allowed_hosts"):
+        create_app(lan_missing)
+
+    # 3. LAN mode with explicit static IP accepts that IP and rejects unlisted hosts.
+    lan_pinned = tmp_path / "lan_pinned.yaml"
+    lan_pinned.write_text(
+        "server:\n  network_access: true\n  allowed_hosts: ['192.168.1.50', '*.ts.net']\n  db_path: lan2.db\nsources: {}\ntabs: []\n",
+        encoding="utf-8",
+    )
+    lan_app = create_app(lan_pinned)
+    with TestClient(lan_app, base_url="http://192.168.1.50:8000") as lan_client:
+        assert lan_client.get("/login").status_code == 200
+    with TestClient(lan_app, base_url="http://mybox.ts.net:8000") as ts_client:
+        assert ts_client.get("/login").status_code == 200
+    with TestClient(lan_app, base_url="http://evil.example:8000") as bad_lan_client:
+        assert bad_lan_client.get("/login").status_code == 400
+
+    # 4. Even when allowed_hosts is ['*'], WebSocket still blocks cross-origin upgrades.
+    lan_wild = tmp_path / "lan_wild.yaml"
+    lan_wild.write_text(
+        "server:\n  network_access: true\n  allowed_hosts: ['*']\n  db_path: lan3.db\nsources: {}\ntabs: []\n",
+        encoding="utf-8",
+    )
+    wild_app = create_app(lan_wild)
+    with TestClient(wild_app, base_url="http://192.168.1.50:8000") as wild_client:
+        assert wild_client.post("/api/auth/login", json={"password": "lan-host-pw"}).status_code == 200
+        with wild_client.websocket_connect("ws://192.168.1.50:8000/ws", headers={"Origin": "http://192.168.1.50:8000"}) as ws:
+            assert ws.receive_json() == {"type": "connected"}
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with wild_client.websocket_connect("ws://192.168.1.50:8000/ws", headers={"Origin": "http://evil.example"}):
+                pass
+        assert exc_info.value.code == 4403
+
+
+def test_google_token_file_permissions_and_concurrent_refresh_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify atomic token writes set 0600/0700 perms on POSIX and concurrent refreshes serialize."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dazzle.sources.google import _save_token_data
+
+    token_dir = tmp_path / ".dazzle"
+    token_file = token_dir / "google_token.json"
+    _save_token_data(
+        token_file,
+        {
+            "access_token": "expired-token",
+            "refresh_token": "refresh-xyz",
+            "expires_at": int(time.time()) - 10,
+            "client_id": "cid-1",
+            "client_secret": "csec-1",
+        },
+    )
+    if os.name != "nt":
+        assert stat.S_IMODE(token_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+
+    refresh_calls = 0
+
+    class _MockResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"access_token": "refreshed-once", "expires_in": 3600}
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, url: str, data=None, **kwargs):
+            nonlocal refresh_calls
+            refresh_calls += 1
+            time.sleep(0.05)
+            return _MockResp()
+
+    monkeypatch.setattr("dazzle.sources.google.httpx.Client", _MockClient)
+    monkeypatch.delenv("DAZZLE_GOOGLE_ACCESS_TOKEN", raising=False)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(
+            pool.map(lambda _: get_google_access_token({"token_path": str(token_file)}, tmp_path), range(4))
+        )
+    assert results == ["refreshed-once"] * 4
+    assert refresh_calls == 1
+
+
+def test_google_yaml_access_token_rejected_and_env_var_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify inline YAML access_token is rejected while DAZZLE_GOOGLE_ACCESS_TOKEN env var works."""
+    monkeypatch.delenv("DAZZLE_GOOGLE_ACCESS_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="access_token"):
+        get_google_access_token({"access_token": "ya29.inline-secret"}, tmp_path)
+
+    monkeypatch.setenv("DAZZLE_GOOGLE_ACCESS_TOKEN", "ya29.env-token")
+    assert get_google_access_token({}, tmp_path) == "ya29.env-token"
+
+
+def test_test_source_blocks_sensitive_env_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify /api/config/test-source blocks Google/auth env vars while allowing regular .env vars."""
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "super-secret-google")
+    monkeypatch.setenv("DAZZLE_GOOGLE_ACCESS_TOKEN", "ya29.secret")
+    monkeypatch.setenv("DAZZLE_PASSWORD", "top-secret-pw")
+    monkeypatch.setenv("SAFE_TEST_GREETING", "hello-from-env")
+
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text("server:\n  title: Env Test\nsources: {}\ntabs: []\n", encoding="utf-8")
+    app = create_app(cfg_file)
+
+    with _make_client(app) as client:
+        for var_name in ("GOOGLE_CLIENT_SECRET", "DAZZLE_GOOGLE_ACCESS_TOKEN", "DAZZLE_PASSWORD"):
+            resp = client.post(
+                "/api/config/test-source",
+                json={"config": {"type": "http_json", "url": f"https://example.invalid/?s=${{{var_name}}}"}},
+            )
+            assert resp.status_code == 400
+            assert var_name in resp.json()["detail"]
+
+        # Non-sensitive env var still expands normally during preview tests.
+        data_file = tmp_path / "hello-from-env.txt"
+        data_file.write_text("preview ok", encoding="utf-8")
+        ok = client.post(
+            "/api/config/test-source",
+            json={"config": {"type": "file", "path": "${SAFE_TEST_GREETING}.txt"}},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["status"] == "ok"
+
+
+def test_oauth_loopback_listener_ignores_stray_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify run_google_oauth_setup ignores /favicon.ico and bad-state callbacks until valid callback arrives."""
+    import threading
+    import urllib.parse
+
+    from dazzle.sources.google import run_google_oauth_setup
+
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "cid-loop")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "csec-loop")
+
+    captured_auth_url: dict[str, str] = {}
+    stray_statuses: list[int] = []
+
+    def _fake_browser_open(url: str) -> bool:
+        captured_auth_url["url"] = url
+
+        def _send_requests() -> None:
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            redirect_uri = qs["redirect_uri"][0]
+            state = qs["state"][0]
+            base = redirect_uri.rsplit("/callback", 1)[0]
+            with real_httpx_client(timeout=5.0) as client:
+                # 1. Stray favicon request should get 404 without aborting setup.
+                r1 = client.get(f"{base}/favicon.ico")
+                stray_statuses.append(r1.status_code)
+                # 2. Wrong state on /callback should get 400 without aborting setup.
+                r2 = client.get(f"{redirect_uri}?state=wrong-state&code=fake")
+                stray_statuses.append(r2.status_code)
+                # 3. Legitimate callback with matching state succeeds.
+                r3 = client.get(f"{redirect_uri}?state={state}&code=real-auth-code")
+                stray_statuses.append(r3.status_code)
+
+        threading.Thread(target=_send_requests, daemon=True).start()
+        return True
+
+    class _MockResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"access_token": "tok-new", "refresh_token": "ref-new", "expires_in": 3600}
+
+    real_httpx_client = httpx.Client
+
+    class _TokenExchangeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, url: str, data=None, **kwargs):
+            assert data["code"] == "real-auth-code"
+            return _MockResp()
+
+    monkeypatch.setattr("dazzle.sources.google.webbrowser.open", _fake_browser_open)
+    monkeypatch.setattr("dazzle.sources.google.httpx.Client", _TokenExchangeClient)
+    # Keep real httpx.Client inside our background thread closure.
+    _ = real_httpx_client
+
+    token_file = tmp_path / ".dazzle" / "google_token.json"
+    saved = run_google_oauth_setup(token_path=token_file, open_browser=True, timeout_seconds=5.0)
+    assert saved["access_token"] == "tok-new"
+    assert stray_statuses == [404, 400, 200]
+    assert token_file.exists()
+
+
+def test_google_drive_folder_id_validation_and_token_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Drive folder_id rejects invalid characters and --google-revoke revokes and deletes token."""
+    from dazzle.sources.google import _save_token_data, fetch_google_drive, revoke_google_oauth_token
+
+    monkeypatch.setenv("DAZZLE_GOOGLE_ACCESS_TOKEN", "ya29.drive-test")
+    bad_cfg = SourceConfig(type="google_drive", folder_id="abc' or '1'='1")
+    with pytest.raises(ValueError, match="Invalid Google Drive folder_id"):
+        fetch_google_drive(bad_cfg, tmp_path)
+
+    # Token revocation POSTs refresh_token to Google and deletes the local file.
+    token_file = tmp_path / ".dazzle" / "google_token.json"
+    _save_token_data(token_file, {"access_token": "a1", "refresh_token": "r1"})
+    revoked_posts: list[tuple[str, dict]] = []
+
+    class _MockResp:
+        status_code = 200
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, url: str, data=None, **kwargs):
+            revoked_posts.append((url, dict(data or {})))
+            return _MockResp()
+
+    monkeypatch.setattr("dazzle.sources.google.httpx.Client", _MockClient)
+    res = revoke_google_oauth_token(token_path=token_file)
+    assert res["existed"] is True
+    assert res["revoked_remotely"] is True
+    assert res["deleted_local"] is True
+    assert not token_file.exists()
+    assert revoked_posts == [("https://oauth2.googleapis.com/revoke", {"token": "r1"})]
+
+    # Calling revoke again when no token exists is a clean no-op.
+    res2 = revoke_google_oauth_token(token_path=token_file)
+    assert res2["existed"] is False
+    assert res2["deleted_local"] is False

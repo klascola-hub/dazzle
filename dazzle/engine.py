@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import time
@@ -17,7 +18,15 @@ from watchdog.observers import Observer
 
 from dazzle.agent import AgentManager
 from dazzle.charts import build_plotly_figure
-from dazzle.config import DashboardConfig, PanelConfig, SourceConfig, expand_env_vars, load_config, resolve_path
+from dazzle.config import (
+    DashboardConfig,
+    PanelConfig,
+    SourceConfig,
+    expand_env_vars,
+    is_sensitive_env_var,
+    load_config,
+    resolve_path,
+)
 from dazzle.models import SourcePayload, SourceState
 from dazzle.sources import SOURCE_FETCHERS, fetch_source, get_watched_paths, mutate_source
 from dazzle.sources.script import coerce_to_payload, load_python_callable, split_python_spec
@@ -413,7 +422,11 @@ class DashboardEngine:
         if env_file.exists():
             load_dotenv(env_file, override=False)
 
-        expanded = expand_env_vars(dict(raw_source or {}))
+        # Block sensitive Google/auth env vars from expansion in untrusted preview requests.
+        expanded = expand_env_vars(
+            dict(raw_source or {}),
+            blocked_var_predicate=is_sensitive_env_var,
+        )
         source_cfg = SourceConfig.model_validate(expanded)
         if source_cfg.type not in SOURCE_FETCHERS:
             supported = ", ".join(sorted(SOURCE_FETCHERS))
@@ -717,13 +730,14 @@ class DashboardEngine:
             if isinstance(payload.data, dict) and "documents" in payload.data:
                 docs = payload.data["documents"]
             else:
+                escaped_pre = f"<pre>{html.escape(str(payload.data))}</pre>"
                 docs = [
                     {
                         "name": panel.title,
                         "frontmatter": {},
                         "markdown": str(payload.data),
-                        "html": f"<pre>{payload.data}</pre>",
-                        "sections": [{"title": None, "html": f"<pre>{payload.data}</pre>"}],
+                        "html": escaped_pre,
+                        "sections": [{"title": None, "html": escaped_pre}],
                     }
                 ]
             base_panel["data"] = {"documents": docs, "collapsible": visual.collapsible}

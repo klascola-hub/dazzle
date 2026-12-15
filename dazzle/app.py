@@ -22,6 +22,8 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette._utils import parse_host_header
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from dazzle.auth import (
     SESSION_COOKIE_NAME,
@@ -33,6 +35,24 @@ from dazzle.engine import DashboardEngine
 
 STATIC_DIR = Path(__file__).parent / "static"
 PLOTLY_JS_PATH = Path(plotly.__file__).parent / "package_data" / "plotly.min.js"
+
+# Defense-in-depth Content-Security-Policy sent on all HTTP responses:
+# - Forbids inline scripts, eval, and remote script hosts (script-src 'self').
+# - Allows inline styles because Plotly SVG rendering, /login, and custom HTML
+#   panels rely on style attributes / <style> blocks.
+# - Allows http/https iframes for explicit visual.type: html iframe_url panels.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' ws: wss:; "
+    "frame-src https: http:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'self'"
+)
 
 
 class ActionRequest(BaseModel):
@@ -86,7 +106,61 @@ class TestSourceRequest(BaseModel):
     config: dict[str, Any]
 
 
-def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
+_MUTATING_HTTP_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+# Header required on mutating /api/* calls to block cross-site form/fetch CSRF requests.
+CSRF_HEADER_NAME = "X-Dazzle"
+CSRF_HEADER_VALUE = "1"
+
+
+def _host_matches_allowed(host: str, allowed_hosts: list[str]) -> bool:
+    """Return ``True`` if normalized *host* matches any entry in *allowed_hosts*."""
+    candidate = host.lower()
+    for pattern in allowed_hosts:
+        pat = pattern.lower()
+        if pat == "*" or candidate == pat:
+            return True
+        if pat.startswith("*.") and candidate.endswith(pat[1:]):
+            return True
+    return False
+
+
+def _is_allowed_ws_origin(
+    origin: str | None,
+    host_header: str | None,
+    allowed_hosts: list[str],
+) -> bool:
+    """Validate a WebSocket ``Origin`` header against allowed hosts and request ``Host``.
+
+    Non-browser clients that omit ``Origin`` are allowed (subject to ``Host`` validation
+    by ``TrustedHostMiddleware``). When ``Origin`` is present, its scheme must be
+    ``http``/``https`` and its hostname must match ``allowed_hosts``; when ``*`` is
+    configured, ``Origin`` must still match the request's ``Host`` header to prevent
+    cross-origin WebSocket hijacking.
+    """
+    if not origin:
+        return True
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    origin_host = parsed.hostname.lower()
+    if ":" in origin_host and not (origin_host.startswith("[") and origin_host.endswith("]")):
+        origin_host = f"[{origin_host}]"
+    if not _host_matches_allowed(origin_host, allowed_hosts):
+        return False
+    # Even when allowed_hosts is wildcarded ('*'), block cross-origin WebSocket upgrades
+    # by verifying the Origin hostname matches the HTTP Host header.
+    if "*" in allowed_hosts:
+        parsed_req_host = parse_host_header(host_header)
+        if parsed_req_host is None or parsed_req_host.host.lower() != origin_host:
+            return False
+    return True
+
+
+def create_app(
+    config_path: str | Path = "dashboard.yaml",
+    *,
+    cli_host: str | None = None,
+) -> FastAPI:
     """Create the FastAPI app wired to a DashboardEngine for the given config file."""
     engine = DashboardEngine(config_path)
     auth = AuthManager(engine.store.db_path.parent)
@@ -103,6 +177,10 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
             "Set DAZZLE_PASSWORD in your .env file (or server.password in dashboard.yaml)."
         )
 
+    allowed_hosts = engine.config.server.effective_allowed_hosts(
+        extra_hosts=[cli_host] if cli_host else None
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         """Start background schedulers/watchers on startup and shut them down cleanly on exit."""
@@ -115,6 +193,34 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
     app = FastAPI(title="Dazzle Dashboard", lifespan=lifespan)
     app.state.engine = engine
     app.state.auth = auth
+    app.state.allowed_hosts = allowed_hosts
+
+    # Middleware registration order in Starlette is inner-to-outer (last registered runs first):
+    #   1. TrustedHostMiddleware (outermost) — rejects invalid Host headers immediately (400)
+    #   2. security_headers_middleware — attaches CSP & nosniff to every response
+    #   3. auth_middleware — enforces session cookie auth when network_access: true (401/303)
+    #   4. csrf_header_middleware (innermost) — requires X-Dazzle: 1 on mutating /api/* routes (403)
+
+    @app.middleware("http")
+    async def csrf_header_middleware(request: Request, call_next):
+        """Require the ``X-Dazzle: 1`` custom header on mutating ``/api/*`` requests.
+
+        Browsers prevent cross-origin sites from sending custom headers without CORS
+        approval, adding an extra CSRF guard alongside Host validation and SameSite cookies.
+        ``/api/auth/login`` is exempted so external JSON login clients still work.
+        """
+        path = request.url.path
+        if (
+            request.method in _MUTATING_HTTP_METHODS
+            and path.startswith("/api/")
+            and path != "/api/auth/login"
+        ):
+            if request.headers.get(CSRF_HEADER_NAME) != CSRF_HEADER_VALUE:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": f"Missing required {CSRF_HEADER_NAME}: {CSRF_HEADER_VALUE} header"},
+                )
+        return await call_next(request)
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
@@ -144,6 +250,17 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
         if path.startswith("/api/"):
             return JSONResponse(status_code=401, content={"detail": "Authentication required"})
         return RedirectResponse(url="/login", status_code=303)
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        """Attach Content-Security-Policy and nosniff headers to every HTTP response."""
+        response = await call_next(request)
+        response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
+
+    # Registered last so TrustedHostMiddleware is outermost for HTTP and WebSocket requests.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -413,6 +530,13 @@ def create_app(config_path: str | Path = "dashboard.yaml") -> FastAPI:
     @app.websocket("/ws")
     async def websocket_updates(ws: WebSocket) -> None:
         """Stream live source refresh, config reload, and agent events to browser clients."""
+        if not _is_allowed_ws_origin(
+            ws.headers.get("origin"),
+            ws.headers.get("host"),
+            allowed_hosts,
+        ):
+            await ws.close(code=4403)
+            return
         if engine.config.server.network_access:
             expected_pw = _active_password()
             token = ws.cookies.get(SESSION_COOKIE_NAME)
@@ -495,6 +619,11 @@ def main() -> None:
         help="Run interactive Google Workspace OAuth setup and exit",
     )
     parser.add_argument(
+        "--google-revoke",
+        action="store_true",
+        help="Revoke the saved Google OAuth token with Google and delete the local token file",
+    )
+    parser.add_argument(
         "--client-secret",
         default=None,
         help="Path to Google Desktop OAuth client_secret.json (for --google-auth)",
@@ -503,6 +632,14 @@ def main() -> None:
         "--token-path",
         default=None,
         help="Output path for Google OAuth token JSON (default: .dazzle/google_token.json)",
+    )
+    parser.add_argument(
+        "--google-scopes",
+        default=None,
+        help=(
+            "Comma-separated Google OAuth scopes for --google-auth "
+            "(default: tasks; options: tasks, tasks_readonly, docs, sheets, drive, all, or full URLs)"
+        ),
     )
     args = parser.parse_args()
 
@@ -514,25 +651,48 @@ def main() -> None:
         from dotenv import load_dotenv
 
         from dazzle.config import resolve_path
-        from dazzle.sources.google import run_google_oauth_setup
+        from dazzle.sources.google import parse_google_scopes, run_google_oauth_setup
 
         base_dir = config_path.parent if config_path.exists() else Path.cwd()
         env_file = base_dir / ".env"
         if env_file.exists():
             load_dotenv(env_file, override=False)
+        try:
+            scopes = parse_google_scopes(args.google_scopes)
+        except ValueError as exc:
+            raise SystemExit(f"Error: {exc}") from exc
         token_target = resolve_path(args.token_path or ".dazzle/google_token.json", base_dir)
         run_google_oauth_setup(
             token_path=token_target,
             client_secret_path=args.client_secret,
+            scopes=scopes,
             open_browser=True,
         )
         print(f"  Saved Google OAuth token to {token_target}\n")
         return
 
+    if args.google_revoke:
+        from dazzle.config import resolve_path
+        from dazzle.sources.google import revoke_google_oauth_token
+
+        base_dir = config_path.parent if config_path.exists() else Path.cwd()
+        token_target = resolve_path(args.token_path or ".dazzle/google_token.json", base_dir)
+        result = revoke_google_oauth_token(token_path=token_target)
+        if not result["existed"]:
+            print(f"\n  No Google OAuth token found at {token_target}\n")
+            return
+        if result["revoked_remotely"]:
+            print(f"\n  Revoked Google OAuth token with Google and deleted {token_target}\n")
+        else:
+            print(f"\n  Deleted local Google OAuth token at {token_target}")
+            if result["warning"]:
+                print(f"  Note: {result['warning']}\n")
+        return
+
     if not config_path.exists():
         raise SystemExit(f"Config file not found: {config_path}")
 
-    app = create_app(config_path)
+    app = create_app(config_path, cli_host=args.host)
     server_cfg = app.state.engine.config.server
     host = args.host or server_cfg.effective_host
     port = args.port or server_cfg.port

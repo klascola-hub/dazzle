@@ -64,6 +64,10 @@ headers:
   Authorization: "Bearer ${API_TOKEN}"
 ```
 
+> **Security notes:**
+> - Never put raw Google `access_token` values in `dashboard.yaml`—inline `access_token` keys are rejected by Dazzle. Use `dazzle --google-auth` (or set `DAZZLE_GOOGLE_ACCESS_TOKEN` in `.env` for CI/testing).
+> - In the browser Visual Editor, **▶ Test Source** (`POST /api/config/test-source`) blocks expanding sensitive credential variables (`GOOGLE_*`, `DAZZLE_GOOGLE_*`, and `DAZZLE_PASSWORD`) so preview requests cannot accidentally leak those secrets. Other `.env` variables still expand normally during source testing.
+
 ---
 
 ## 2. To-Do & Checklist Sources
@@ -134,24 +138,43 @@ sources:
 
 ### One-Time Google OAuth Setup
 
-All four Google sources (`google_tasks`, `google_sheet`, `google_doc`, `google_drive`) share a single local OAuth token with automatic refresh:
+All four Google sources (`google_tasks`, `google_sheet`, `google_doc`, `google_drive`) share a single local OAuth token with automatic thread-safe refresh:
 
-1. Open [Google Cloud Console](https://console.cloud.google.com/), create (or select) a project, and enable the APIs you plan to use:
+1. Open [Google Cloud Console](https://console.cloud.google.com/), create (or select) a project, and enable only the APIs you plan to use:
    - **Google Tasks API**
    - **Google Sheets API**
    - **Google Docs API**
    - **Google Drive API**
 2. Under **APIs & Services → Credentials**, create an **OAuth client ID** with application type **Desktop app**, and download the JSON file as `client_secret.json`.
    *(If your OAuth consent screen is in Testing mode, add your Google account under Test Users.)*
-3. Run the Dazzle setup helper once:
+3. Choose the minimum scopes needed for your configured sources using `--google-scopes` (defaults to `tasks` only when omitted):
+
+   | `--google-scopes` alias | Google OAuth Scope | Required By |
+   | :--- | :--- | :--- |
+   | `tasks` *(default)* | `https://www.googleapis.com/auth/tasks` | `google_tasks` (read + check off / add / edit / delete) |
+   | `tasks_readonly` | `https://www.googleapis.com/auth/tasks.readonly` | `google_tasks` (read-only) |
+   | `docs` | `https://www.googleapis.com/auth/documents.readonly` | `google_doc` |
+   | `sheets` | `https://www.googleapis.com/auth/spreadsheets.readonly` | `google_sheet` |
+   | `drive` | `https://www.googleapis.com/auth/drive.metadata.readonly` | `google_drive` (lists/searches file metadata without reading file contents) |
+   | `all` | Shorthand for `tasks,docs,sheets,drive` | All four Google sources |
+
    ```bash
-   # Linux / macOS
+   # Linux / macOS — Google Tasks only (default)
    .venv/bin/dazzle --google-auth --client-secret path/to/client_secret.json
 
+   # Linux / macOS — specific subset of scopes
+   .venv/bin/dazzle --google-auth --client-secret path/to/client_secret.json --google-scopes tasks,docs,sheets,drive
+
    # Windows
-   .venv\Scripts\dazzle --google-auth --client-secret path\to\client_secret.json
+   .venv\Scripts\dazzle --google-auth --client-secret path\to\client_secret.json --google-scopes tasks,docs
    ```
-4. Approve access in your browser. Dazzle saves the refreshable token to `.dazzle/google_token.json` (permissions `0600` on Linux/macOS).
+4. Approve access in your browser. Dazzle atomically saves the refreshable token to `.dazzle/google_token.json` (`0700` directory / `0600` file on Linux/macOS). On Windows, keep Dazzle inside your user profile directory (running `scripts\setup_windows.ps1` restricts `.dazzle` to your user account via `icacls`).
+5. **Upgrading from an older token:** Re-run `dazzle --google-auth` (with your chosen `--google-scopes`) so Google replaces any previous `drive.readonly` grant with the narrower `drive.metadata.readonly` scope.
+6. **Sign out / revoke access:** Run `dazzle --google-revoke` (optionally with `--token-path`) to revoke the refresh token with Google and delete `.dazzle/google_token.json`:
+   ```bash
+   .venv/bin/dazzle --google-revoke
+   ```
+   *(For CI or temporary testing, you can also set `DAZZLE_GOOGLE_ACCESS_TOKEN` in `.env` instead of creating a token file. Inline `access_token:` keys in `dashboard.yaml` are rejected.)*
 
 ---
 
@@ -179,7 +202,7 @@ sources:
 
 ### `google_doc`
 
-Reads a Google Doc (including headings, bullet lists, and tables) and renders it as a collapsible `markdown_card` panel.
+Reads a Google Doc (including headings, bullet lists, and tables) and renders it as a collapsible `markdown_card` panel. Text runs are HTML-escaped before Markdown rendering and sanitized via `nh3`, so any HTML-like text inside a shared Doc always renders safely as plain text.
 
 | Key | Required | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -202,8 +225,8 @@ Lists or searches Google Drive files into a searchable `table` with clickable `O
 
 | Key | Required | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `folder_id` | No | `null` | Limit results to files inside a specific folder (full folder URL or folder ID). |
-| `query` | No | `null` | Additional [Google Drive search query](https://developers.google.com/drive/api/guides/search-files) filter (e.g., `"name contains 'Q4'"`). `trashed = false` is always applied. |
+| `folder_id` | No | `null` | Limit results to files inside a specific folder (full folder URL or bare Drive folder ID containing only letters, digits, `-`, and `_`). |
+| `query` | No | `null` | Intentional raw [Google Drive search query](https://developers.google.com/drive/api/guides/search-files) passthrough (e.g., `"name contains 'Q4'"`). `trashed = false` is always applied. Note: with the default `drive.metadata.readonly` scope, metadata filters work while `fullText contains` requires content-read scope. |
 | `limit` | No | `25` | Maximum number of files returned. |
 | `order_by` | No | `"modifiedTime desc"` | Drive API `orderBy` expression. |
 | `token_path` | No | `.dazzle/google_token.json` | Custom OAuth token file path. |
@@ -241,7 +264,7 @@ updated: 2026-12-10
 ## Risks
 - Waiting on SQL Server firewall approval
 ```
-Level-2 headings (`## ...`) become collapsible sections when `visual: { type: markdown_card, collapsible: true }`.
+Level-2 headings (`## ...`) become collapsible sections when `visual: { type: markdown_card, collapsible: true }`. Rendered Markdown HTML is sanitized with `nh3` (standard Markdown formatting, tables, code blocks, and `http`/`https`/`mailto` links are preserved; raw `<script>`, `<iframe>`, event-handler attributes, `javascript:`/`data:` URLs, and inline `style` attributes are stripped). If you need custom styled HTML markup, use a `visual: { type: html }` panel instead.
 
 | Key | Required | Default | Description |
 | :--- | :--- | :--- | :--- |

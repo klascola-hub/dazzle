@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -17,11 +18,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import markdown
 
 from dazzle.config import SourceConfig, resolve_path
 from dazzle.models import SourcePayload, utc_now_iso
-from dazzle.sources.file import _coerce_value, _render_markdown_sections
+from dazzle.sources.file import _coerce_value, _render_markdown_sections, render_markdown_html
 from dazzle.sources.todo_md import (
     _DUE_RE,
     parse_retention_days,
@@ -32,21 +32,86 @@ from dazzle.sources.todo_md import (
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 TASKS_API_BASE = "https://tasks.googleapis.com/tasks/v1"
 DOCS_API_BASE = "https://docs.googleapis.com/v1"
 SHEETS_API_BASE = "https://sheets.googleapis.com/v4"
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 
-DEFAULT_GOOGLE_SCOPES = [
-    "https://www.googleapis.com/auth/tasks",
-    "https://www.googleapis.com/auth/documents.readonly",
-    "https://www.googleapis.com/auth/spreadsheets.readonly",
-    "https://www.googleapis.com/auth/drive.readonly",
+# Short CLI aliases mapped to least-privilege Google OAuth 2.0 scope URLs.
+# Notably, `drive` requests `drive.metadata.readonly` (not `drive.readonly`) so
+# listing/searching files does not grant read access to every Drive file's body.
+GOOGLE_SCOPE_ALIASES: dict[str, str] = {
+    "tasks": "https://www.googleapis.com/auth/tasks",
+    "tasks_readonly": "https://www.googleapis.com/auth/tasks.readonly",
+    "docs": "https://www.googleapis.com/auth/documents.readonly",
+    "sheets": "https://www.googleapis.com/auth/spreadsheets.readonly",
+    "drive": "https://www.googleapis.com/auth/drive.metadata.readonly",
+}
+
+# Least-privilege default: only request Google Tasks unless the user opts in to more scopes.
+DEFAULT_GOOGLE_SCOPES: list[str] = [
+    GOOGLE_SCOPE_ALIASES["tasks"],
 ]
+
+_ALL_SCOPE_KEYS: tuple[str, ...] = ("tasks", "docs", "sheets", "drive")
+
+
+def parse_google_scopes(raw: str | list[str] | None) -> list[str]:
+    """Parse CLI scope aliases or full Google OAuth URLs into a deduplicated scope list.
+
+    Accepts comma-separated short aliases (``tasks``, ``tasks_readonly``, ``docs``,
+    ``sheets``, ``drive``, ``all``) as well as full ``https://`` scope URLs.
+    Returns :data:`DEFAULT_GOOGLE_SCOPES` (``tasks`` only) when *raw* is ``None``
+    or empty.
+
+    Args:
+        raw: Comma-separated string, list of scope tokens, or ``None``.
+
+    Returns:
+        Ordered, deduplicated list of Google OAuth scope URLs.
+
+    Raises:
+        ValueError: If an unknown alias or invalid scope token is supplied.
+    """
+    if raw is None:
+        return list(DEFAULT_GOOGLE_SCOPES)
+    tokens = raw.split(",") if isinstance(raw, str) else list(raw)
+    cleaned = [str(tok).strip() for tok in tokens if str(tok).strip()]
+    if not cleaned:
+        return list(DEFAULT_GOOGLE_SCOPES)
+
+    resolved: list[str] = []
+    for tok in cleaned:
+        lower = tok.lower()
+        if lower == "all":
+            for key in _ALL_SCOPE_KEYS:
+                url = GOOGLE_SCOPE_ALIASES[key]
+                if url not in resolved:
+                    resolved.append(url)
+        elif lower in GOOGLE_SCOPE_ALIASES:
+            url = GOOGLE_SCOPE_ALIASES[lower]
+            if url not in resolved:
+                resolved.append(url)
+        elif tok.startswith("https://"):
+            if tok not in resolved:
+                resolved.append(tok)
+        else:
+            valid = ", ".join((*GOOGLE_SCOPE_ALIASES.keys(), "all"))
+            raise ValueError(
+                f"Unknown Google scope '{tok}'. Valid aliases: {valid} (or a full https:// scope URL)."
+            )
+    return resolved
 
 _TAG_RE = re.compile(r"(?:^|\s)#([A-Za-z0-9_-]+)")
 _GOOGLE_ID_RE = re.compile(r"/d/([A-Za-z0-9_-]+)")
 _DRIVE_FOLDER_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
+# Strict allowlist for Google Drive folder/file IDs embedded in Drive `q` expressions.
+_VALID_GOOGLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+# Serializes concurrent Google OAuth token refreshes across asyncio.to_thread workers
+# so parallel source fetches cannot race or corrupt the token file on disk.
+_TOKEN_REFRESH_LOCK = threading.Lock()
 
 
 def extract_google_id(raw: str) -> str:
@@ -76,20 +141,47 @@ def resolve_token_path(params: dict[str, Any], base_dir: Path) -> Path:
 
 
 def _save_token_data(token_path: Path, token_data: dict[str, Any]) -> None:
-    """Persist OAuth token data to disk with owner-only permissions on POSIX systems.
+    """Atomically persist OAuth token data to disk with owner-only permissions on POSIX.
+
+    Creates the parent directory with mode ``0o700`` (POSIX), writes to a sibling temp
+    file opened directly with mode ``0o600`` so the token is never world-readable,
+    and swaps it into place via :func:`os.replace`.
 
     Args:
         token_path: Destination JSON file path.
         token_data: Token payload including access/refresh tokens and expiry timestamp.
     """
     token_path.parent.mkdir(parents=True, exist_ok=True)
-    token_path.write_text(json.dumps(token_data, indent=2), encoding="utf-8")
     if os.name != "nt":
         try:
-            # Restrict file permissions to user read/write only since it stores OAuth tokens.
-            os.chmod(token_path, 0o600)
+            # Restrict token directory (e.g. .dazzle/) to owner-only access on POSIX.
+            os.chmod(token_path.parent, 0o700)
         except OSError:
             pass
+
+    serialized = json.dumps(token_data, indent=2)
+    tmp_path = token_path.parent / f".{token_path.name}.{secrets.token_hex(8)}.tmp"
+    # Open the temp file with O_CREAT|O_EXCL and mode 0o600 from creation time to avoid
+    # any brief window where a freshly written token file inherits a looser umask.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(str(tmp_path), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_path, token_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def load_client_credentials(
@@ -128,6 +220,7 @@ def run_google_oauth_setup(
     client_secret_path: str | Path | None = None,
     scopes: list[str] | None = None,
     open_browser: bool = True,
+    timeout_seconds: float = 180.0,
 ) -> dict[str, Any]:
     """
     Run an interactive Desktop OAuth 2.0 (PKCE + loopback) login flow and persist tokens locally.
@@ -149,12 +242,27 @@ def run_google_oauth_setup(
         """Temporary loopback HTTP handler capturing Google's OAuth redirect code."""
 
         def do_GET(self) -> None:  # noqa: N802
-            """Validate OAuth state and extract the authorization code from query params."""
+            """Handle OAuth callback on ``/callback``, ignoring stray paths or bad states."""
             parsed = urllib.parse.urlparse(self.path)
+            # Ignore stray browser/scanner requests (e.g. /favicon.ico) without aborting setup.
+            if parsed.path != "/callback":
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"Not Found")
+                return
+
             qs = urllib.parse.parse_qs(parsed.query)
+            # Reject mismatched OAuth state with 400 without recording a fatal error so a
+            # stray request cannot disrupt the user's legitimate callback before timeout.
             if qs.get("state", [None])[0] != state_token:
-                result_box["error"] = "OAuth state mismatch."
-            elif "error" in qs:
+                self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"<h2>Invalid OAuth state</h2><p>Please complete authorization from the original browser tab.</p>")
+                return
+
+            if "error" in qs:
                 result_box["error"] = qs["error"][0]
             elif "code" in qs:
                 result_box["code"] = qs["code"][0]
@@ -193,13 +301,20 @@ def run_google_oauth_setup(
     auth_url = f"{GOOGLE_AUTH_URL}?{urllib.parse.urlencode(auth_params)}"
 
     print("\n  Authorize Dazzle with Google:")
+    print(f"  Scopes: {', '.join(scope_list)}")
     print(f"  {auth_url}\n")
     if open_browser:
         webbrowser.open(auth_url)
 
-    server.timeout = 180
+    # Loop handle_request() until a valid /callback with matching state arrives or the deadline expires.
+    deadline = time.monotonic() + timeout_seconds
     try:
-        server.handle_request()
+        while result_box["code"] is None and result_box["error"] is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            server.timeout = remaining
+            server.handle_request()
     finally:
         server.server_close()
 
@@ -235,10 +350,72 @@ def run_google_oauth_setup(
     return stored
 
 
+def revoke_google_oauth_token(*, token_path: Path) -> dict[str, Any]:
+    """Revoke the stored Google OAuth token with Google and delete the local token file.
+
+    Attempts to revoke the ``refresh_token`` (or ``access_token`` if no refresh token
+    is present) via Google's OAuth 2.0 revocation endpoint, and removes *token_path*
+    from disk even if the remote token was already expired or revoked.
+
+    Args:
+        token_path: Path to the saved local Google OAuth token JSON file.
+
+    Returns:
+        Summary dict with ``existed``, ``revoked_remotely``, ``deleted_local``, and
+        optional ``warning`` string.
+    """
+    if not token_path.exists():
+        return {
+            "existed": False,
+            "revoked_remotely": False,
+            "deleted_local": False,
+            "warning": None,
+        }
+
+    token_to_revoke: str | None = None
+    warning: str | None = None
+    try:
+        data = json.loads(token_path.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict):
+            token_to_revoke = data.get("refresh_token") or data.get("access_token")
+    except (OSError, json.JSONDecodeError) as exc:
+        warning = f"Could not parse local token file before deletion: {exc}"
+
+    revoked_remotely = False
+    if token_to_revoke:
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(
+                    GOOGLE_REVOKE_URL,
+                    data={"token": str(token_to_revoke)},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+            if resp.status_code == 200:
+                revoked_remotely = True
+            else:
+                warning = f"Google revoke endpoint returned HTTP {resp.status_code} (token may already be revoked)."
+        except httpx.HTTPError as exc:
+            warning = f"Could not reach Google revoke endpoint ({exc}); deleting local token file anyway."
+
+    token_path.unlink(missing_ok=True)
+    return {
+        "existed": True,
+        "revoked_remotely": revoked_remotely,
+        "deleted_local": True,
+        "warning": warning,
+    }
+
+
 def get_google_access_token(params: dict[str, Any], base_dir: Path) -> str:
     """Return a valid Google OAuth access token, refreshing automatically when expired."""
-    # Allow direct env/config token override for simple testing or CI
-    direct = params.get("access_token") or os.environ.get("DAZZLE_GOOGLE_ACCESS_TOKEN")
+    # Reject inline access_token keys in dashboard.yaml to avoid committing tokens to git
+    # or exposing them via /api/config/editor; use DAZZLE_GOOGLE_ACCESS_TOKEN env var for CI/tests.
+    if params.get("access_token"):
+        raise ValueError(
+            "Inline 'access_token' in dashboard.yaml is not supported for security reasons. "
+            "Run `dazzle --google-auth` or set the DAZZLE_GOOGLE_ACCESS_TOKEN environment variable."
+        )
+    direct = os.environ.get("DAZZLE_GOOGLE_ACCESS_TOKEN")
     if direct:
         return str(direct)
 
@@ -256,36 +433,45 @@ def get_google_access_token(params: dict[str, Any], base_dir: Path) -> str:
     if access_token and (expires_at == 0 or time.time() < expires_at - 60):
         return str(access_token)
 
-    refresh_token = token_data.get("refresh_token")
-    if not refresh_token:
-        raise RuntimeError(
-            f"Google access token in {token_path} expired and has no refresh_token. Re-run `dazzle --google-auth`."
-        )
+    # Acquire a process-wide lock before refreshing and re-read from disk so concurrent
+    # source fetches reuse a freshly written token instead of racing on refresh/write.
+    with _TOKEN_REFRESH_LOCK:
+        token_data = json.loads(token_path.read_text(encoding="utf-8-sig"))
+        access_token = token_data.get("access_token")
+        expires_at = float(token_data.get("expires_at", 0))
+        if access_token and (expires_at == 0 or time.time() < expires_at - 60):
+            return str(access_token)
 
-    client_id = token_data.get("client_id") or os.environ.get("GOOGLE_CLIENT_ID")
-    client_secret = token_data.get("client_secret") or os.environ.get("GOOGLE_CLIENT_SECRET", "")
-    if not client_id:
-        raise RuntimeError("Missing client_id for Google token refresh. Re-run `dazzle --google-auth`.")
+        refresh_token = token_data.get("refresh_token")
+        if not refresh_token:
+            raise RuntimeError(
+                f"Google access token in {token_path} expired and has no refresh_token. Re-run `dazzle --google-auth`."
+            )
 
-    refresh_body = {
-        "client_id": client_id,
-        "refresh_token": refresh_token,
-        "grant_type": "refresh_token",
-    }
-    if client_secret:
-        refresh_body["client_secret"] = client_secret
+        client_id = token_data.get("client_id") or os.environ.get("GOOGLE_CLIENT_ID")
+        client_secret = token_data.get("client_secret") or os.environ.get("GOOGLE_CLIENT_SECRET", "")
+        if not client_id:
+            raise RuntimeError("Missing client_id for Google token refresh. Re-run `dazzle --google-auth`.")
 
-    with httpx.Client(timeout=15.0) as client:
-        resp = client.post(GOOGLE_TOKEN_URL, data=refresh_body)
-        resp.raise_for_status()
-        refreshed = resp.json()
+        refresh_body = {
+            "client_id": client_id,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }
+        if client_secret:
+            refresh_body["client_secret"] = client_secret
 
-    token_data["access_token"] = refreshed["access_token"]
-    token_data["expires_at"] = int(time.time()) + int(refreshed.get("expires_in", 3600))
-    if refreshed.get("refresh_token"):
-        token_data["refresh_token"] = refreshed["refresh_token"]
-    _save_token_data(token_path, token_data)
-    return str(token_data["access_token"])
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(GOOGLE_TOKEN_URL, data=refresh_body)
+            resp.raise_for_status()
+            refreshed = resp.json()
+
+        token_data["access_token"] = refreshed["access_token"]
+        token_data["expires_at"] = int(time.time()) + int(refreshed.get("expires_in", 3600))
+        if refreshed.get("refresh_token"):
+            token_data["refresh_token"] = refreshed["refresh_token"]
+        _save_token_data(token_path, token_data)
+        return str(token_data["access_token"])
 
 
 def _google_headers(token: str) -> dict[str, str]:
@@ -565,7 +751,8 @@ def _google_doc_to_markdown(doc_json: dict[str, Any]) -> str:
             for pe in para.get("elements") or []:
                 run = pe.get("textRun")
                 if run and isinstance(run.get("content"), str):
-                    parts.append(run["content"])
+                    # Escape &, <, > so Doc text is never interpreted as raw HTML by Python-Markdown.
+                    parts.append(html.escape(run["content"], quote=False))
             text = "".join(parts).rstrip("\r\n")
             if text.strip():
                 lines.append(f"{prefix}{text.strip()}")
@@ -586,7 +773,8 @@ def _google_doc_to_markdown(doc_json: dict[str, Any]) -> str:
                             for pe in cp.get("elements") or []:
                                 run = pe.get("textRun")
                                 if run and isinstance(run.get("content"), str):
-                                    cell_parts.append(run["content"].strip())
+                                    # Escape &, <, > in table cell text runs before Markdown rendering.
+                                    cell_parts.append(html.escape(run["content"].strip(), quote=False))
                     cells.append(" ".join(p for p in cell_parts if p).replace("|", "\\|"))
                 if cells:
                     table_rows.append(cells)
@@ -620,7 +808,7 @@ def fetch_google_doc(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
 
     title = str(doc_json.get("title") or f"Google Doc {document_id[:8]}")
     md_text = _google_doc_to_markdown(doc_json)
-    full_html = markdown.markdown(md_text, extensions=["tables", "fenced_code", "nl2br"])
+    full_html = render_markdown_html(md_text)
 
     doc = {
         "name": title,
@@ -652,6 +840,11 @@ def _friendly_mime(mime_type: str) -> str:
     return mapping.get(mime_type, mime_type.rsplit("/", 1)[-1])
 
 
+def _escape_drive_query_literal(value: str) -> str:
+    """Escape backslashes and single quotes for Google Drive API v3 ``q`` string literals."""
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
 def fetch_google_drive(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
     """List or search files in Google Drive into a clean tabular view with clickable links."""
     params = source_cfg.extra_params()
@@ -663,8 +856,15 @@ def fetch_google_drive(source_cfg: SourceConfig, base_dir: Path) -> SourcePayloa
     q_parts = ["trashed = false"]
     if params.get("folder_id"):
         fid = extract_google_id(str(params["folder_id"]))
-        q_parts.append(f"'{fid}' in parents")
+        # Validate folder_id strictly before embedding in the Drive query expression.
+        if not _VALID_GOOGLE_ID_RE.fullmatch(fid):
+            raise ValueError(
+                f"Invalid Google Drive folder_id '{fid}'. Expected letters, digits, hyphens, or underscores."
+            )
+        safe_fid = _escape_drive_query_literal(fid)
+        q_parts.append(f"'{safe_fid}' in parents")
     if params.get("query"):
+        # Intentional raw Drive API v3 query passthrough configured by the dashboard author.
         q_parts.append(f"({params['query']})")
 
     with httpx.Client(timeout=15.0) as client:

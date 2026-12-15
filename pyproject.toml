@@ -16,6 +16,7 @@ dependencies = [
     "sqlalchemy>=2.0.35",
     "openpyxl>=3.1.5",
     "markdown>=3.7",
+    "nh3>=0.3.0",
 ]
 
 [project.optional-dependencies]

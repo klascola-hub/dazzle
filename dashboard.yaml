@@ -6,6 +6,9 @@ server:
   title: Dazzle
   port: 8000
   network_access: false  # Keep private on localhost by default
+  # When network_access: true, DAZZLE_PASSWORD (in .env) and allowed_hosts are both required.
+  # List the server's own LAN IP and/or Tailscale hostname (localhost is always allowed):
+  # allowed_hosts: ["192.168.1.50", "my-server.tailnet.ts.net"]
   db_path: .dazzle/cache.db
 
 sources:
@@ -38,7 +41,10 @@ sources:
 
   # --- Uncomment & customize Phase 2 examples below ---
   #
-  # # Personal To-Dos via Google Tasks (run `dazzle --google-auth --client-secret client_secret.json` once)
+  # # Personal To-Dos via Google Tasks
+  # # Run once: `dazzle --google-auth --client-secret client_secret.json` (defaults to `tasks` scope only)
+  # # To include Docs/Sheets/Drive too: add `--google-scopes tasks,docs,sheets,drive` (or `all`)
+  # # To sign out & revoke token: `dazzle --google-revoke`
   # personal_todos:
   #   type: google_tasks
   #   tasklist: "@default"

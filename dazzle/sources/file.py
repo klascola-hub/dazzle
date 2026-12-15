@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import html
 import json
 import re
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import markdown
+import nh3
 import yaml
 from openpyxl import load_workbook
 
@@ -18,6 +20,45 @@ from dazzle.models import SourcePayload
 
 # Matches leading YAML frontmatter delimited by "---" lines at the top of a Markdown file.
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
+
+# Restrict Markdown links/images to safe web and email schemes; blocks javascript:, data:, etc.
+_SAFE_MARKDOWN_URL_SCHEMES: set[str] = {"http", "https", "mailto"}
+
+
+def sanitize_markdown_html(raw_html: str) -> str:
+    """Sanitize Markdown-rendered HTML using an allowlist to prevent XSS.
+
+    Strips raw ``<script>``/``<iframe>``/``<style>`` tags, inline event-handler
+    attributes (e.g. ``onerror``), and unsafe URI schemes (e.g. ``javascript:``
+    and ``data:``) while preserving standard Markdown formatting and tables.
+
+    Args:
+        raw_html: HTML string generated from Markdown text.
+
+    Returns:
+        Sanitized HTML safe to assign to ``innerHTML``.
+    """
+    return nh3.clean(
+        raw_html,
+        url_schemes=_SAFE_MARKDOWN_URL_SCHEMES,
+        link_rel="noopener noreferrer",
+    )
+
+
+def render_markdown_html(md_text: str) -> str:
+    """Convert Markdown text to sanitized HTML with tables, fenced code, and line breaks.
+
+    Args:
+        md_text: Raw Markdown text.
+
+    Returns:
+        Sanitized HTML output suitable for ``markdown_card`` panels.
+    """
+    raw_html = markdown.markdown(
+        md_text,
+        extensions=["tables", "fenced_code", "nl2br"],
+    )
+    return sanitize_markdown_html(raw_html)
 
 
 def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
@@ -53,11 +94,8 @@ def _render_markdown_sections(body: str) -> list[dict[str, Any]]:
         raw = "\n".join(buffer).strip()
         if not raw and current_title is None:
             return
-        html = markdown.markdown(
-            raw,
-            extensions=["tables", "fenced_code", "nl2br"],
-        )
-        sections.append({"title": current_title, "markdown": raw, "html": html})
+        rendered_html = render_markdown_html(raw)
+        sections.append({"title": current_title, "markdown": raw, "html": rendered_html})
 
     for line in body.splitlines():
         if line.startswith("## "):
@@ -83,7 +121,7 @@ def _read_markdown_doc(file_path: Path) -> dict[str, Any]:
     raw_text = file_path.read_text(encoding="utf-8-sig")
     frontmatter, body = _split_frontmatter(raw_text)
     mtime = datetime.fromtimestamp(file_path.stat().st_mtime, tz=timezone.utc).isoformat()
-    full_html = markdown.markdown(body, extensions=["tables", "fenced_code", "nl2br"])
+    full_html = render_markdown_html(body)
     return {
         "name": frontmatter.get("title") or file_path.stem.replace("_", " ").replace("-", " ").title(),
         "file": str(file_path),
@@ -184,8 +222,9 @@ def fetch_file(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
     if fmt in {"html", "htm"}:
         return SourcePayload(shape="html", data=file_path.read_text(encoding="utf-8-sig"), meta={"path": str(file_path)})
 
-    # Plain text fallback rendered neatly as markdown card
+    # Plain text fallback rendered neatly as markdown card (HTML-escaped to prevent injection)
     text = file_path.read_text(encoding="utf-8-sig")
+    escaped_pre = f"<pre>{html.escape(text)}</pre>"
     return SourcePayload(
         shape="markdown",
         data={
@@ -195,8 +234,8 @@ def fetch_file(source_cfg: SourceConfig, base_dir: Path) -> SourcePayload:
                     "file": str(file_path),
                     "frontmatter": {},
                     "markdown": text,
-                    "html": f"<pre>{text}</pre>",
-                    "sections": [{"title": None, "markdown": text, "html": f"<pre>{text}</pre>"}],
+                    "html": escaped_pre,
+                    "sections": [{"title": None, "markdown": text, "html": escaped_pre}],
                 }
             ]
         },

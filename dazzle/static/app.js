@@ -26,6 +26,12 @@
     logoutBtn: document.getElementById("logout-btn"),
   };
 
+  /** Perform a same-origin API fetch with the required X-Dazzle CSRF guard header. */
+  function apiFetch(url, options = {}) {
+    const headers = { "X-Dazzle": "1", ...(options.headers || {}) };
+    return fetch(url, { ...options, headers });
+  }
+
   /** Escape untrusted text before inserting into HTML template strings. */
   function escapeHtml(text) {
     const div = document.createElement("div");
@@ -287,7 +293,7 @@
       btn.textContent = "↻";
       btn.addEventListener("click", async () => {
         btn.disabled = true;
-        await fetch(`/api/sources/${encodeURIComponent(panel.source)}/refresh`, { method: "POST" });
+        await apiFetch(`/api/sources/${encodeURIComponent(panel.source)}/refresh`, { method: "POST" });
         btn.disabled = false;
       });
       meta.appendChild(btn);
@@ -534,7 +540,7 @@
 
   /** Send a bidirectional mutation (add/toggle/edit/delete) to a writable data source. */
   async function sendSourceAction(sourceId, action, payload) {
-    const resp = await fetch(`/api/sources/${encodeURIComponent(sourceId)}/actions`, {
+    const resp = await apiFetch(`/api/sources/${encodeURIComponent(sourceId)}/actions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action, payload }),
@@ -1914,7 +1920,7 @@
           stopBtn.className = "agent-btn agent-btn-danger";
           stopBtn.textContent = "Stop";
           stopBtn.addEventListener("click", async () => {
-            await fetch(`/api/agent/sessions/${encodeURIComponent(sess.id)}/stop`, { method: "POST" });
+            await apiFetch(`/api/agent/sessions/${encodeURIComponent(sess.id)}/stop`, { method: "POST" });
             await openManagedSession(sess.id);
           });
           headBtns.appendChild(stopBtn);
@@ -1923,7 +1929,7 @@
           delBtn.className = "agent-btn";
           delBtn.textContent = "Close";
           delBtn.addEventListener("click", async () => {
-            await fetch(`/api/agent/sessions/${encodeURIComponent(sess.id)}`, { method: "DELETE" });
+            await apiFetch(`/api/agent/sessions/${encodeURIComponent(sess.id)}`, { method: "DELETE" });
             aState.view = "new";
             aState.selectedId = null;
             aState.sessionDetail = null;
@@ -1969,7 +1975,7 @@
           const prompt = replyInput.value.trim();
           if (!prompt) return;
           replyInput.value = "";
-          const resp = await fetch(`/api/agent/sessions/${encodeURIComponent(sess.id)}/message`, {
+          const resp = await apiFetch(`/api/agent/sessions/${encodeURIComponent(sess.id)}/message`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ prompt }),
@@ -2087,7 +2093,7 @@
             e.preventDefault();
             const prompt = resumeInput.value.trim();
             if (!prompt) return;
-            const resp = await fetch("/api/agent/sessions", {
+            const resp = await apiFetch("/api/agent/sessions", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -2209,7 +2215,7 @@
         errEl.textContent = "";
         launchBtn.disabled = true;
         try {
-          const resp = await fetch("/api/agent/sessions", {
+          const resp = await apiFetch("/api/agent/sessions", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -2443,13 +2449,13 @@
 
   els.refreshAll.addEventListener("click", async () => {
     els.refreshAll.disabled = true;
-    await fetch("/api/refresh", { method: "POST" });
+    await apiFetch("/api/refresh", { method: "POST" });
     els.refreshAll.disabled = false;
   });
 
   if (els.logoutBtn) {
     els.logoutBtn.addEventListener("click", async () => {
-      await fetch("/api/auth/logout", { method: "POST" });
+      await apiFetch("/api/auth/logout", { method: "POST" });
       location.href = "/login";
     });
   }
