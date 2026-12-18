@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from dazzle import __version__
 from dazzle.agent import AgentManager
 from dazzle.charts import build_plotly_figure
 from dazzle.config import (
@@ -768,6 +769,7 @@ class DashboardEngine:
             )
         return {
             "title": self.config.server.title,
+            "version": __version__,
             "theme": self.config.server.theme,
             "config_path": str(self.config_path),
             "config_error": self.config_error,

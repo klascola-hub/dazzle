@@ -18,6 +18,7 @@
 
   const els = {
     title: document.getElementById("app-title"),
+    version: document.getElementById("app-version"),
     tabBar: document.getElementById("tab-bar"),
     grid: document.getElementById("grid-container"),
     banner: document.getElementById("config-banner"),
@@ -173,8 +174,13 @@
     if (!snap) return;
 
     document.documentElement.dataset.theme = snap.theme || "midnight";
-    document.title = snap.title || "Dazzle";
-    renderRainbowBrand(els.title, snap.title || "Dazzle");
+    const appTitle = snap.title || "Dazzle";
+    document.title = appTitle;
+    renderRainbowBrand(els.title, appTitle);
+    els.title.title = snap.version ? `${appTitle} v${snap.version}` : appTitle;
+    if (els.version) {
+      els.version.textContent = snap.version ? `v${snap.version}` : "";
+    }
     if (els.logoutBtn) {
       els.logoutBtn.classList.toggle("hidden", !snap.auth_enabled);
     }

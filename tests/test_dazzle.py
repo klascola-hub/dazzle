@@ -2440,3 +2440,28 @@ def test_dashboard_themes_config_snapshot_plotly_and_login(
         saved_yaml = cfg_file.read_text(encoding="utf-8")
         assert "# Keep my comment" in saved_yaml
         assert "theme: crimson_teal  # light mode" in saved_yaml
+
+
+def test_version_exposed_in_cli_and_dashboard_snapshot(tmp_path: Path) -> None:
+    """Verify __version__ is surfaced via --version, FastAPI app metadata, and /api/dashboard."""
+    import subprocess
+
+    from dazzle import __version__
+
+    assert __version__ == "1.0.0"
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "dazzle.app", "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert __version__ in proc.stdout
+
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text("tabs: []\n", encoding="utf-8")
+    app = create_app(cfg_file)
+    assert app.version == __version__
+    with _make_client(app) as client:
+        snap = client.get("/api/dashboard").json()
+        assert snap["version"] == __version__

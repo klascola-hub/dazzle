@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from starlette._utils import parse_host_header
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from dazzle import __version__
 from dazzle.auth import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -190,7 +191,7 @@ def create_app(
         finally:
             await engine.stop()
 
-    app = FastAPI(title="Dazzle Dashboard", lifespan=lifespan)
+    app = FastAPI(title="Dazzle Dashboard", version=__version__, lifespan=lifespan)
     app.state.engine = engine
     app.state.auth = auth
     app.state.allowed_hosts = allowed_hosts
@@ -612,6 +613,12 @@ def main() -> None:
     """CLI entry point for launching Dazzle or running one-time Google OAuth setup."""
     parser = argparse.ArgumentParser(description="Run the Dazzle personal dashboard.")
     parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
         "-c",
         "--config",
         default="dashboard.yaml",
@@ -706,7 +713,7 @@ def main() -> None:
 
     display_host = "127.0.0.1" if host == "0.0.0.0" else host
     url = f"http://{display_host}:{port}"
-    print(f"\n  Dazzle running at {url}")
+    print(f"\n  Dazzle v{__version__} running at {url}")
     if server_cfg.network_access:
         print(f"  Home-network hosting ENABLED (bound to {host}, password auth active)")
     print(f"  Config: {config_path}\n")

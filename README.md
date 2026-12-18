@@ -47,7 +47,7 @@ uv pip install -e ".[dev]"
 
 **Optional extras:** Replace `".[dev]"` with `.` for runtime dependencies only, or `".[dev,mssql]"` to also install `pyodbc` for SQL Server / ODBC sources. If you prefer activating the environment (`source .venv/bin/activate` on Linux/macOS or `.venv\Scripts\Activate.ps1` on Windows), you can run `dazzle` and `pytest` directly without the `.venv/bin/` prefix.
 
-Then open `http://127.0.0.1:8000` in your browser.
+Then open `http://127.0.0.1:8000` in your browser. You can check the installed version anytime with `.venv/bin/dazzle --version` (or `-V`), or right next to the top-left **Dazzle** title in the dashboard.
 
 ## Google Workspace & Google Tasks Setup
 
