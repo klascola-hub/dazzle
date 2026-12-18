@@ -9,7 +9,24 @@ from typing import Any, Callable, Literal
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+AVAILABLE_THEMES: tuple[str, ...] = (
+    "midnight",
+    "paper",
+    "crimson_teal",
+    "crimson_cobalt",
+    "cobalt_amber",
+    "emerald_rose",
+)
+ThemeName = Literal[
+    "midnight",
+    "paper",
+    "crimson_teal",
+    "crimson_cobalt",
+    "cobalt_amber",
+    "emerald_rose",
+]
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _DURATION_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
@@ -131,15 +148,28 @@ def _normalize_host_entry(raw: str) -> str:
 
 
 class ServerConfig(BaseModel):
-    """HTTP server binding, title, storage, Host allowlist, and optional LAN authentication settings."""
+    """HTTP server binding, title, color theme, storage, Host allowlist, and optional LAN auth."""
 
     title: str = "Dazzle"
+    theme: ThemeName = "midnight"
     host: str = "127.0.0.1"
     port: int = 8000
     network_access: bool = False
     password: str | None = None
     allowed_hosts: list[str] = Field(default_factory=list)
     db_path: str = ".dazzle/cache.db"
+
+    @field_validator("theme", mode="before")
+    @classmethod
+    def _normalize_theme(cls, value: Any) -> str:
+        """Normalize theme names case-insensitively and provide a helpful error on unknown names."""
+        if value is None or str(value).strip() == "":
+            return "midnight"
+        cleaned = str(value).strip().lower()
+        if cleaned not in AVAILABLE_THEMES:
+            valid = ", ".join(AVAILABLE_THEMES)
+            raise ValueError(f"Unknown server.theme '{value}'. Valid themes: {valid}.")
+        return cleaned
 
     @property
     def effective_host(self) -> str:

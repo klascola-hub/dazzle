@@ -2193,3 +2193,250 @@ def test_google_drive_folder_id_validation_and_token_revocation(
     res2 = revoke_google_oauth_token(token_path=token_file)
     assert res2["existed"] is False
     assert res2["deleted_local"] is False
+
+
+def test_todo_markdown_due_space_and_set_due(tmp_path: Path) -> None:
+    """Verify spaced due:/done: tokens parse cleanly and set_due edits/clears due dates in-place."""
+    from datetime import date
+
+    from dazzle.sources.todo_md import fetch_todo_markdown, mutate_todo_markdown
+
+    today = date.today().isoformat()
+    todo_file = tmp_path / "TODO.md"
+    # Use CRLF line endings to verify mutations preserve them cleanly.
+    raw = (
+        "# To-Do\r\n\r\n"
+        "- [ ] Dry basement due: 2026-12-15 #home\r\n"
+        "- [ ] Faculty search Due:  2026-12-16\r\n"
+        "- [ ] No due date yet #planning\r\n"
+        f"- [x] Finished task due: 2026-12-10 done: {today}\r\n"
+    )
+    todo_file.write_bytes(raw.encode("utf-8"))
+    cfg = SourceConfig(type="todo_markdown", path=str(todo_file), completed_retention_days=0)
+
+    payload = fetch_todo_markdown(cfg, tmp_path)
+    items = payload.data
+    assert len(items) == 4
+    assert items[0]["text"] == "Dry basement"
+    assert items[0]["due"] == "2026-12-15"
+    assert items[0]["tags"] == ["home"]
+    assert items[1]["text"] == "Faculty search"
+    assert items[1]["due"] == "2026-12-16"
+    assert items[2]["text"] == "No due date yet"
+    assert items[2]["due"] is None
+    assert items[3]["text"] == "Finished task"
+    assert items[3]["due"] == "2026-12-10"
+    assert items[3]["completed_at"] == today
+
+    # 1. Update an existing spaced due date while preserving #home tag and CRLF endings.
+    updated = mutate_todo_markdown(
+        cfg, "set_due", {"line_no": items[0]["line_no"], "due": "2026-12-22"}, tmp_path
+    )
+    assert updated.data[0]["due"] == "2026-12-22"
+    assert updated.data[0]["tags"] == ["home"]
+    assert updated.data[0]["text"] == "Dry basement"
+    assert b"\r\n" in todo_file.read_bytes()
+
+    # 2. Assign a due date to an undated task.
+    updated = mutate_todo_markdown(
+        cfg, "set_due", {"line_no": items[2]["line_no"], "due": "2026-12-28"}, tmp_path
+    )
+    assert updated.data[2]["due"] == "2026-12-28"
+    assert updated.data[2]["tags"] == ["planning"]
+
+    # 3. Clear a due date cleanly.
+    updated = mutate_todo_markdown(
+        cfg, "set_due", {"line_no": items[1]["line_no"], "due": None}, tmp_path
+    )
+    assert updated.data[1]["due"] is None
+    assert updated.data[1]["text"] == "Faculty search"
+
+    # 4. Updating a completed task's due date preserves its done: stamp.
+    updated = mutate_todo_markdown(
+        cfg, "set_due", {"line_no": items[3]["line_no"], "due": "2026-12-19"}, tmp_path
+    )
+    assert updated.data[3]["due"] == "2026-12-19"
+    assert updated.data[3]["completed_at"] == today
+
+    # 5. Invalid due date strings are rejected clearly.
+    with pytest.raises(ValueError, match="Invalid due date"):
+        mutate_todo_markdown(cfg, "set_due", {"line_no": items[0]["line_no"], "due": "12/25/2026"}, tmp_path)
+
+    # 6. Editing task text preserves existing #tags, due date, and done stamp.
+    updated = mutate_todo_markdown(
+        cfg, "edit", {"line_no": items[0]["line_no"], "text": "Dry basement floor"}, tmp_path
+    )
+    assert updated.data[0]["text"] == "Dry basement floor"
+    assert updated.data[0]["tags"] == ["home"]
+    assert updated.data[0]["due"] == "2026-12-22"
+
+    # 7. Editing tags via set_tags updates/deduplicates tags without altering task text or due date.
+    updated = mutate_todo_markdown(
+        cfg, "set_tags", {"line_no": items[0]["line_no"], "tags": "#home, urgent #HOME"}, tmp_path
+    )
+    assert updated.data[0]["text"] == "Dry basement floor"
+    assert updated.data[0]["tags"] == ["home", "urgent"]
+    assert updated.data[0]["due"] == "2026-12-22"
+
+    # Clearing tags removes all #tags cleanly while keeping due date intact.
+    updated = mutate_todo_markdown(
+        cfg, "set_tags", {"line_no": items[0]["line_no"], "tags": ""}, tmp_path
+    )
+    assert updated.data[0]["text"] == "Dry basement floor"
+    assert updated.data[0]["tags"] == []
+    assert updated.data[0]["due"] == "2026-12-22"
+
+    # Invalid tag characters raise ValueError.
+    with pytest.raises(ValueError, match="Invalid tag"):
+        mutate_todo_markdown(cfg, "set_tags", {"line_no": items[0]["line_no"], "tags": "#bad!tag"}, tmp_path)
+
+
+def test_google_tasks_set_due_and_spaced_due_add(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify google_tasks parses spaced due: on add and updates/clears due via set_due."""
+    from dazzle.sources.google import mutate_google_tasks
+
+    monkeypatch.setenv("DAZZLE_GOOGLE_ACCESS_TOKEN", "ya29.tasks-due-test")
+    calls: list[tuple[str, str, dict]] = []
+
+    class _MockResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def get(self, url: str, **kwargs):
+            if url.endswith("/t1"):
+                return _MockResp({"id": "t1", "title": "Book flights #travel"})
+            return _MockResp({"items": []})
+
+        def post(self, url: str, json=None, **kwargs):
+            calls.append(("POST", url, dict(json or {})))
+            return _MockResp({"id": "t1"})
+
+        def patch(self, url: str, json=None, **kwargs):
+            calls.append(("PATCH", url, dict(json or {})))
+            return _MockResp({"id": "t1"})
+
+    monkeypatch.setattr("dazzle.sources.google.httpx.Client", _MockClient)
+    cfg = SourceConfig(type="google_tasks", tasklist="@default")
+
+    mutate_google_tasks(cfg, "add", {"text": "Book flights due: 2026-12-20"}, tmp_path)
+    mutate_google_tasks(cfg, "set_due", {"id": "t1", "due": "2026-12-24"}, tmp_path)
+    mutate_google_tasks(cfg, "set_due", {"id": "t1", "due": None}, tmp_path)
+    mutate_google_tasks(cfg, "edit", {"id": "t1", "text": "Book direct flights"}, tmp_path)
+    mutate_google_tasks(cfg, "set_tags", {"id": "t1", "tags": "#travel #urgent"}, tmp_path)
+
+    assert calls[0][0] == "POST"
+    assert calls[0][2] == {"title": "Book flights", "due": "2026-12-20T00:00:00.000Z"}
+    assert calls[1][0] == "PATCH"
+    assert calls[1][2] == {"due": "2026-12-24T00:00:00.000Z"}
+    assert calls[2][0] == "PATCH"
+    assert calls[2][2] == {"due": None}
+    assert calls[3][0] == "PATCH"
+    assert calls[3][2] == {"title": "Book direct flights #travel"}
+    assert calls[4][0] == "PATCH"
+    assert calls[4][2] == {"title": "Book flights #travel #urgent"}
+
+
+def test_dashboard_themes_config_snapshot_plotly_and_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify server.theme validation, live switching, Plotly theme templates, and login page styling."""
+    from dazzle.auth import render_login_html
+    from dazzle.config import AVAILABLE_THEMES, ServerConfig
+
+    # Case-insensitive normalization and helpful validation error (including removed themes).
+    assert ServerConfig().theme == "midnight"
+    assert ServerConfig(theme=" Paper ").theme == "paper"
+    assert ServerConfig(theme="CRIMSON_TEAL").theme == "crimson_teal"
+    assert ServerConfig(theme="crimson_cobalt").theme == "crimson_cobalt"
+    assert ServerConfig(theme="cobalt_amber").theme == "cobalt_amber"
+    assert ServerConfig(theme="emerald_rose").theme == "emerald_rose"
+    for invalid_name in ("neon-vaporwave", "parchment", "espresso", "forest", "crimson"):
+        with pytest.raises(ValueError, match="Unknown server.theme"):
+            ServerConfig(theme=invalid_name)
+
+    # Login page renders theme-appropriate color scheme, rainbow title, and complementary button color.
+    paper_login = render_login_html(title="My Dash", theme="paper")
+    assert "color-scheme: light;" in paper_login
+    assert "--bg: #f4f3ef;" in paper_login
+    crimson_login = render_login_html(title="Dazzle", theme="crimson_teal")
+    assert "color-scheme: light;" in crimson_login
+    assert "--accent: #dc2626;" in crimson_login
+    assert "4px solid #dc2626" in crimson_login
+    assert "background: #0d9488;" in crimson_login
+    assert '<span style="color:#e11d48">D</span>' in crimson_login
+
+    # End-to-end dashboard snapshot + Plotly theme + editor round-trip theme switch.
+    csv_file = tmp_path / "metrics.csv"
+    csv_file.write_text("date,val\n2026-12-01,10\n2026-12-02,15\n", encoding="utf-8")
+    cfg_file = tmp_path / "dashboard.yaml"
+    cfg_file.write_text(
+        "# Keep my comment\n"
+        "server:\n"
+        "  title: Theme Test\n"
+        "  theme: paper  # light mode\n"
+        "sources:\n"
+        "  m:\n"
+        "    type: file\n"
+        f"    path: {csv_file.name}\n"
+        "tabs:\n"
+        "  - name: Main\n"
+        "    panels:\n"
+        "      - title: Trend\n"
+        "        source: m\n"
+        "        visual:\n"
+        "          type: chart\n"
+        "          x: date\n"
+        "          y: val\n",
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg_file)
+    with _make_client(app) as client:
+        client.post("/api/refresh")
+        snap = client.get("/api/dashboard").json()
+        assert snap["theme"] == "paper"
+        fig = snap["tabs"][0]["panels"][0]["figure"]
+        assert fig["layout"]["font"]["color"] == "#44403c"
+        assert fig["data"][0]["line"]["color"] == "#1d4ed8"
+
+        # Editor payload advertises all themes, and updating server.theme preserves comments.
+        ed = client.get("/api/config/editor").json()
+        assert ed["schema"]["themes"] == list(AVAILABLE_THEMES)
+        assert set(AVAILABLE_THEMES) == {
+            "midnight",
+            "paper",
+            "crimson_teal",
+            "crimson_cobalt",
+            "cobalt_amber",
+            "emerald_rose",
+        }
+        updated_server = {**ed["server"], "theme": "crimson_teal"}
+        resp = client.put("/api/config/editor", json={"server": updated_server})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["snapshot"]["theme"] == "crimson_teal"
+        fig2 = body["snapshot"]["tabs"][0]["panels"][0]["figure"]
+        assert fig2["layout"]["font"]["color"] == "#1f2937"
+        assert fig2["data"][0]["line"]["color"] == "#dc2626"
+
+        saved_yaml = cfg_file.read_text(encoding="utf-8")
+        assert "# Keep my comment" in saved_yaml
+        assert "theme: crimson_teal  # light mode" in saved_yaml

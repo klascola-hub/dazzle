@@ -673,7 +673,12 @@ class DashboardEngine:
                 else payload.data
             )
             try:
-                base_panel["figure"] = build_plotly_figure(chart_data, visual, self.base_dir)
+                base_panel["figure"] = build_plotly_figure(
+                    chart_data,
+                    visual,
+                    self.base_dir,
+                    theme=self.config.server.theme,
+                )
             except Exception as exc:  # noqa: BLE001
                 base_panel["status"] = "error"
                 base_panel["error"] = f"Chart error: {exc}"
@@ -763,6 +768,7 @@ class DashboardEngine:
             )
         return {
             "title": self.config.server.title,
+            "theme": self.config.server.theme,
             "config_path": str(self.config_path),
             "config_error": self.config_error,
             "auth_enabled": bool(self.config.server.network_access),

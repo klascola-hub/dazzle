@@ -1780,7 +1780,47 @@
     });
     tabControls.appendChild(addTabBtn);
 
+    const THEME_LABELS = {
+      paper: "Paper (Light)",
+      crimson_teal: "Crimson & Teal (Red / Teal)",
+      crimson_cobalt: "Crimson & Cobalt (Red / Blue)",
+      cobalt_amber: "Cobalt & Amber (Blue / Orange)",
+      emerald_rose: "Emerald & Rose (Green / Rose)",
+      midnight: "Midnight (Dark)",
+    };
+    const availableThemes = editorState.config?.schema?.themes || [
+      "paper",
+      "crimson_teal",
+      "crimson_cobalt",
+      "cobalt_amber",
+      "emerald_rose",
+      "midnight",
+    ];
+    const currentTheme = editorState.config?.server?.theme || snapshot?.theme || "midnight";
+    const themeSel = el("select", {
+      className: "edit-bar-select",
+      title: "Dashboard color theme (saved to server.theme in dashboard.yaml)",
+      onChange: async (e) => {
+        const nextTheme = e.target.value;
+        const cfg = await ensureEditorConfig();
+        const nextServer = cloneJson(cfg.server || {});
+        nextServer.theme = nextTheme;
+        await saveEditorSections({ server: nextServer }, `Switched theme to "${nextTheme}"`);
+      },
+    });
+    availableThemes.forEach((name) => {
+      themeSel.appendChild(
+        el("option", {
+          value: name,
+          textContent: THEME_LABELS[name] || name,
+          selected: currentTheme === name,
+        })
+      );
+    });
+
     const globalActions = el("div", { className: "edit-bar-group" }, [
+      el("span", { className: "edit-bar-label", textContent: "Theme:" }),
+      themeSel,
       el("button", {
         type: "button",
         className: "edit-btn edit-btn-primary",

@@ -1,9 +1,9 @@
 /* Phase 3 Hybrid Visual Editor Styles */
 
 .btn-icon.active-edit {
-  background: rgba(56, 189, 248, 0.18);
-  border-color: var(--accent);
-  color: var(--accent);
+  background: var(--btn-primary-bg);
+  border-color: var(--btn-primary-border);
+  color: var(--btn-primary-text);
 }
 
 .edit-bar {
@@ -15,7 +15,7 @@
   gap: 8px 14px;
   padding: 6px 14px;
   background: var(--surface-alt);
-  border-bottom: 1px solid rgba(56, 189, 248, 0.3);
+  border-bottom: 1px solid var(--accent-border);
   font-size: 12px;
 }
 
@@ -49,9 +49,9 @@
 }
 
 .edit-btn {
-  background: var(--surface);
-  color: var(--text);
-  border: 1px solid var(--border-strong);
+  background: var(--btn-secondary-bg);
+  color: var(--btn-secondary-text);
+  border: 1px solid var(--btn-secondary-border);
   border-radius: 6px;
   padding: 4px 9px;
   font-size: 12px;
@@ -60,8 +60,8 @@
 }
 
 .edit-btn:hover:not(:disabled) {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--btn-accent);
+  color: var(--btn-accent);
 }
 
 .edit-btn:disabled {
@@ -70,10 +70,16 @@
 }
 
 .edit-btn-primary {
-  background: rgba(56, 189, 248, 0.18);
-  border-color: rgba(56, 189, 248, 0.45);
-  color: var(--accent);
+  background: var(--btn-primary-bg);
+  border-color: var(--btn-primary-border);
+  color: var(--btn-primary-text);
   font-weight: 600;
+}
+
+.edit-btn-primary:hover:not(:disabled) {
+  background: var(--btn-primary-bg-hover);
+  border-color: var(--btn-primary-border);
+  color: var(--btn-primary-text);
 }
 
 .edit-btn-danger:hover:not(:disabled) {
@@ -84,12 +90,12 @@
 /* On-grid edit mode panel decorations */
 .panel.edit-mode {
   border-style: dashed;
-  border-color: rgba(56, 189, 248, 0.45);
+  border-color: var(--accent-border);
 }
 
 .panel.edit-mode .panel-header {
   cursor: grab;
-  background: rgba(56, 189, 248, 0.05);
+  background: var(--accent-subtle);
 }
 
 .panel.edit-mode.dragging {
@@ -100,7 +106,7 @@
 .panel.edit-mode.drag-over {
   border-style: solid;
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
+  box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
 .panel-drag-handle {
@@ -154,7 +160,7 @@
   min-width: 0;
   border: 2px dashed var(--border-strong);
   border-radius: var(--radius);
-  background: rgba(17, 24, 39, 0.45);
+  background: var(--slot-bg);
   color: var(--muted);
   cursor: pointer;
   font-size: 13px;
@@ -165,7 +171,7 @@
 .panel-add-slot:hover {
   border-color: var(--accent);
   color: var(--accent);
-  background: rgba(56, 189, 248, 0.08);
+  background: var(--surface-hover);
 }
 
 .panel-add-slot-sub {
@@ -179,7 +185,7 @@
   position: fixed;
   inset: 0;
   z-index: 1000;
-  background: rgba(2, 6, 23, 0.72);
+  background: var(--backdrop);
   backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
@@ -196,7 +202,7 @@
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  box-shadow: var(--shadow-modal);
   overflow: hidden;
 }
 
@@ -231,7 +237,7 @@
 
 .editor-modal-close:hover {
   color: var(--text);
-  background: rgba(148, 163, 184, 0.14);
+  background: var(--muted-soft);
 }
 
 .editor-modal-body {
@@ -361,9 +367,9 @@
 }
 
 .editor-chip {
-  background: rgba(56, 189, 248, 0.12);
+  background: var(--accent-soft);
   color: var(--accent);
-  border: 1px solid rgba(56, 189, 248, 0.3);
+  border: 1px solid var(--accent-border);
   border-radius: 999px;
   padding: 2px 8px;
   font-size: 11px;
@@ -371,13 +377,13 @@
 }
 
 .editor-chip:hover {
-  background: rgba(56, 189, 248, 0.22);
+  background: var(--accent-soft-strong);
 }
 
 .editor-error {
-  background: rgba(248, 113, 113, 0.14);
-  border: 1px solid rgba(248, 113, 113, 0.45);
-  color: #fecaca;
+  background: var(--alert-soft);
+  border: 1px solid var(--alert-border);
+  color: var(--alert-text);
   border-radius: 7px;
   padding: 8px 10px;
   font-size: 12px;
@@ -393,12 +399,12 @@
 }
 
 .editor-test-result.ok {
-  border-color: rgba(52, 211, 153, 0.45);
+  border-color: var(--ok-border);
 }
 
 .editor-test-result.err {
-  border-color: rgba(248, 113, 113, 0.45);
-  color: #fecaca;
+  border-color: var(--alert-border);
+  color: var(--alert-text);
 }
 
 .editor-test-preview {
@@ -454,8 +460,8 @@
 }
 
 .source-item-btn.active {
-  background: rgba(56, 189, 248, 0.14);
-  border-color: rgba(56, 189, 248, 0.35);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
 }
 
 .source-item-id {
@@ -497,8 +503,8 @@
 }
 
 .editor-mode-tab.active {
-  background: rgba(56, 189, 248, 0.18);
-  color: var(--accent);
+  background: var(--tab-active-bg);
+  color: var(--tab-active-text);
   font-weight: 600;
 }
 
@@ -510,16 +516,16 @@
   z-index: 1200;
   background: var(--surface-alt);
   color: var(--text);
-  border: 1px solid rgba(56, 189, 248, 0.45);
+  border: 1px solid var(--accent-border);
   border-radius: 8px;
   padding: 8px 14px;
   font-size: 12.5px;
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow-toast);
 }
 
 .editor-toast.error {
-  border-color: rgba(248, 113, 113, 0.6);
-  color: #fecaca;
+  border-color: var(--alert-border);
+  color: var(--alert-text);
 }
 
 @media (max-width: 720px) {

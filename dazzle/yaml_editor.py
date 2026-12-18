@@ -13,7 +13,7 @@ from typing import Any
 import yaml
 from dotenv import load_dotenv
 
-from dazzle.config import DashboardConfig, SourceConfig, expand_env_vars
+from dazzle.config import AVAILABLE_THEMES, DashboardConfig, SourceConfig, expand_env_vars
 from dazzle.models import SourceState
 from dazzle.sources import SOURCE_FETCHERS
 
@@ -48,6 +48,7 @@ EDITOR_SCHEMA: dict[str, Any] = {
         "agent_monitor",
     ],
     "chart_types": ["line", "bar", "area", "scatter", "sparkline"],
+    "themes": list(AVAILABLE_THEMES),
 }
 
 

@@ -274,7 +274,12 @@ def create_app(
             request.cookies.get(SESSION_COOKIE_NAME), expected_pw
         ):
             return RedirectResponse(url="/", status_code=303)
-        return HTMLResponse(render_login_html(title=engine.config.server.title))
+        return HTMLResponse(
+            render_login_html(
+                title=engine.config.server.title,
+                theme=engine.config.server.theme,
+            )
+        )
 
     @app.post("/login", include_in_schema=False)
     async def login_form_submit(request: Request):
@@ -287,6 +292,7 @@ def create_app(
                 render_login_html(
                     title=engine.config.server.title,
                     error="DAZZLE_PASSWORD is not configured in .env.",
+                    theme=engine.config.server.theme,
                 ),
                 status_code=503,
             )
@@ -298,6 +304,7 @@ def create_app(
                 render_login_html(
                     title=engine.config.server.title,
                     error="Incorrect password. Try again.",
+                    theme=engine.config.server.theme,
                 ),
                 status_code=401,
             )

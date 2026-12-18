@@ -7,7 +7,8 @@ A lightweight, reconfigurable personal dashboard powered by **Python**, **YAML**
 - **Offline & VPN friendly**: Latest data is always cached locally in SQLite; if a database or API is unreachable, Dazzle keeps displaying cached data with a subtle **Stale / Cached** badge.
 - **Human-editable charts**: Standard charts take ~5 lines of YAML; custom charts take ~15 lines of standard Python Plotly.
 - **Built-in Phase 2 capabilities**: Interactive AI Agent panel supporting both **Antigravity (`agy`)** and **OpenAI Codex CLI (`codex`)** (with graceful degradation when neither is installed), Google Workspace & Tasks connectors, and opt-in home-network hosting with password login.
-- **Hybrid Visual Editor (Phase 3)**: Click **✎ Edit** in the browser topbar to rearrange panels via drag-and-drop, resize grids, configure all 8 visual types (with auto-discovered field suggestions), manage & test-run all 12 data sources, or edit raw YAML—while writing cleanly back to `dashboard.yaml` and preserving comments, `${ENV_VAR}` placeholders, UTF-8 BOMs, and Windows `CRLF` line endings.
+- **Selectable color themes**: Set `server.theme` in `dashboard.yaml` (or switch live in **✎ Edit** mode) between `paper` (clean light), `crimson_teal` (red outlines + teal buttons), `crimson_cobalt` (red outlines + blue buttons), `cobalt_amber` (blue outlines + amber-orange buttons), `emerald_rose` (green outlines + rose buttons), and `midnight` (dark default)—automatically styling panels, Plotly charts, and the `/login` page.
+- **Hybrid Visual Editor (Phase 3)**: Click **✎ Edit** in the browser topbar to switch color themes, rearrange panels via drag-and-drop, resize grids, configure all 8 visual types (with auto-discovered field suggestions), manage & test-run all 12 data sources, or edit raw YAML—while writing cleanly back to `dashboard.yaml` and preserving comments, `${ENV_VAR}` placeholders, UTF-8 BOMs, and Windows `CRLF` line endings.
 
 ## Quick Start
 
@@ -143,7 +144,7 @@ Dazzle shuts down cleanly on `SIGINT` (`Ctrl+C`) or `SIGTERM` (`kill <pid>`), st
 
 Click **✎ Edit** in the top-right bar to switch into Edit Mode without leaving the dashboard:
 
-- **Tab & Grid Toolbar:** Rename the active tab, adjust the viewport-locked `Rows × Cols` grid (`1×1` up to `6×6`), reorder (`◀` / `▶`), add (`+ Tab`), or delete tabs.
+- **Tab, Theme & Grid Toolbar:** Switch the dashboard color theme (`server.theme`), rename the active tab, adjust the viewport-locked `Rows × Cols` grid (`1×1` up to `6×6`), reorder (`◀` / `▶`), add (`+ Tab`), or delete tabs.
 - **On-Grid Panel Layout:** Drag and drop panels directly on the grid (or use `←` / `→` header buttons), duplicate (`⧉`), delete (`✕`), or click any empty `+ Add Panel` slot.
 - **Panel & Visual Settings Modal:** Configure titles, `col_span` / `row_span`, target tab, transforms, and visual-specific options across all 8 panel types (`chart`, `kpi`, `table`, `checklist`, `markdown_card`, `html`, `agent`, `agent_monitor`)—with field/column autocomplete populated automatically from cached SQLite payloads.
 - **Data Sources Manager & Live Test:** Create, edit, rename (auto-updating panel references), or delete any of the 12 built-in source types, and click **▶ Test Source** to preview the shape, row count, and discovered fields before saving.
@@ -156,8 +157,8 @@ Click **✎ Edit** in the top-right bar to switch into Edit Mode without leaving
 
 | Source `type` | Purpose |
 | :--- | :--- |
-| `todo_markdown` | Bidirectional Markdown checklist (auto-stamps `done:YYYY-MM-DD` and hides completed tasks after the day completed) |
-| `google_tasks` | Bidirectional Google Tasks checklist (add, toggle, edit, delete, with same-day completion aging) |
+| `todo_markdown` | Bidirectional Markdown checklist (inline task/tag/due-date editing, auto-stamps `done:YYYY-MM-DD`, hides older completed tasks) |
+| `google_tasks` | Bidirectional Google Tasks checklist (add, toggle, inline task/tag/due-date edit, delete, with same-day completion aging) |
 | `google_sheet` | Read a Google Sheet range into tabular data for charts, KPIs, or tables |
 | `google_doc` | Read a Google Doc into collapsible Markdown project cards |
 | `google_drive` | List/search recent or folder-scoped Google Drive files with clickable links |

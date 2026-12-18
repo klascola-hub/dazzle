@@ -9,6 +9,8 @@ from typing import Any
 
 import plotly.graph_objects as go
 
+from dazzle.charts import get_chart_theme_style
+
 
 def fetch_watchlist(_params: dict[str, Any]) -> list[dict[str, Any]]:
     """Example custom Python data source returning a plain list of rows."""
@@ -32,11 +34,14 @@ def latest_open_tickets(rows: list[dict[str, Any]], _meta: dict[str, Any]) -> di
     }
 
 
-def build_watchlist_chart(rows: list[dict[str, Any]], _visual: dict[str, Any]) -> go.Figure:
+def build_watchlist_chart(rows: list[dict[str, Any]], visual: dict[str, Any]) -> go.Figure:
     """Example custom Plotly chart (~15 lines of standard Python, no JS/TS needed)."""
+    style = get_chart_theme_style(visual.get("theme"))
     symbols = [r["symbol"] for r in rows]
     changes = [r["change_pct"] for r in rows]
-    colors = ["#34d399" if c >= 0 else "#f87171" for c in changes]
+    ok_color = style["palette"][1]
+    alert_color = style["alert_color"]
+    colors = [ok_color if c >= 0 else alert_color for c in changes]
 
     fig = go.Figure(
         data=[
@@ -50,9 +55,10 @@ def build_watchlist_chart(rows: list[dict[str, Any]], _visual: dict[str, Any]) -
         ]
     )
     fig.update_layout(
-        template="plotly_dark",
+        template=style["template"],
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(color=style["font_color"]),
         margin=dict(l=40, r=16, t=18, b=32),
         yaxis_title="Daily Change (%)",
         showlegend=False,

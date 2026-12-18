@@ -24,7 +24,10 @@ from dazzle.models import SourcePayload, utc_now_iso
 from dazzle.sources.file import _coerce_value, _render_markdown_sections, render_markdown_html
 from dazzle.sources.todo_md import (
     _DUE_RE,
+    _merge_tags,
+    parse_due_date_input,
     parse_retention_days,
+    parse_tags_input,
     should_show_completed_task,
     strip_due_token,
     strip_tag_tokens,
@@ -654,7 +657,56 @@ def mutate_google_tasks(
             if not task_id or not new_text:
                 raise ValueError("edit requires task 'id' and non-empty 'text'.")
             task_url = f"{list_url}/{urllib.parse.quote(task_id, safe='')}"
-            resp = client.patch(task_url, headers=headers, json={"title": new_text})
+            due_match = _DUE_RE.search(new_text)
+            without_due = strip_due_token(new_text) if due_match else new_text
+            inline_tags = _TAG_RE.findall(without_due)
+            base_title = strip_tag_tokens(without_due) if inline_tags else without_due
+            if not base_title:
+                raise ValueError("Task text cannot be empty.")
+
+            if "tags" in payload:
+                final_tags = _merge_tags(parse_tags_input(payload.get("tags")), inline_tags)
+            else:
+                cur = client.get(task_url, headers=headers)
+                cur.raise_for_status()
+                existing_title = str(cur.json().get("title") or "")
+                final_tags = _merge_tags(_TAG_RE.findall(existing_title), inline_tags)
+
+            tag_suffix = " ".join(f"#{t}" for t in final_tags)
+            patch_body: dict[str, Any] = {
+                "title": f"{base_title} {tag_suffix}".strip() if tag_suffix else base_title
+            }
+            if "due" in payload:
+                new_due = parse_due_date_input(payload.get("due"))
+                patch_body["due"] = f"{new_due}T00:00:00.000Z" if new_due else None
+            elif due_match:
+                patch_body["due"] = f"{due_match.group(1)}T00:00:00.000Z"
+            resp = client.patch(task_url, headers=headers, json=patch_body)
+            resp.raise_for_status()
+
+        elif action == "set_due":
+            task_id = str(payload.get("id") or "")
+            if not task_id:
+                raise ValueError("set_due requires task 'id'.")
+            new_due = parse_due_date_input(payload.get("due"))
+            task_url = f"{list_url}/{urllib.parse.quote(task_id, safe='')}"
+            patch_body = {"due": f"{new_due}T00:00:00.000Z" if new_due else None}
+            resp = client.patch(task_url, headers=headers, json=patch_body)
+            resp.raise_for_status()
+
+        elif action == "set_tags":
+            task_id = str(payload.get("id") or "")
+            if not task_id:
+                raise ValueError("set_tags requires task 'id'.")
+            new_tags = parse_tags_input(payload.get("tags"))
+            task_url = f"{list_url}/{urllib.parse.quote(task_id, safe='')}"
+            cur = client.get(task_url, headers=headers)
+            cur.raise_for_status()
+            existing_title = str(cur.json().get("title") or "")
+            base_title = strip_tag_tokens(existing_title) or existing_title.strip()
+            tag_suffix = " ".join(f"#{t}" for t in new_tags)
+            next_title = f"{base_title} {tag_suffix}".strip() if tag_suffix else base_title
+            resp = client.patch(task_url, headers=headers, json={"title": next_title})
             resp.raise_for_status()
 
         elif action == "delete":

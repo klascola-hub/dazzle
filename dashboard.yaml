@@ -4,6 +4,7 @@
 
 server:
   title: Dazzle
+  theme: midnight  # Color theme: paper (light), crimson_teal (red/teal), crimson_cobalt (red/blue), cobalt_amber (blue/orange), emerald_rose (green/rose), midnight (dark, default)
   port: 8000
   network_access: false  # Keep private on localhost by default
   # When network_access: true, DAZZLE_PASSWORD (in .env) and allowed_hosts are both required.

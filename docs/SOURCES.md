@@ -8,7 +8,7 @@ This guide explains how to configure every built-in Dazzle data source and visua
 
 ## Table of Contents
 
-1. [Common Source Settings & Secrets](#1-common-source-settings--secrets)
+1. [Common Source Settings, Themes & Secrets](#1-common-source-settings--secrets)
 2. [To-Do & Checklist Sources](#2-to-do--checklist-sources)
    - [`todo_markdown`](#todo_markdown-bidirectional-markdown-checklist)
    - [`google_tasks`](#google_tasks-bidirectional-google-tasks)
@@ -33,6 +33,30 @@ This guide explains how to configure every built-in Dazzle data source and visua
 ---
 
 ## 1. Common Source Settings & Secrets
+
+### Dashboard Color Themes (`server.theme`)
+
+Choose a color palette under `server:` in `dashboard.yaml` (hot-reloaded on save, or switchable in one click from the **✎ Edit** toolbar). Built-in Plotly charts, UI panels, and the LAN `/login` screen all adapt automatically:
+
+| `server.theme` | Style | Description |
+| :--- | :--- | :--- |
+| `midnight` *(default)* | Dark | Deep navy-slate canvas with sky-blue accents |
+| `paper` | Light | Clean editorial white cards on warm stone-gray with subtle cobalt accents |
+| `crimson_teal` | Red / Teal | Crisp light cards with bold red outlines & stripes paired with complementary vivid teal buttons and active tabs |
+| `crimson_cobalt` | Red / Blue | Crisp light cards with bold red outlines & stripes paired with strong royal blue buttons and active tabs |
+| `cobalt_amber` | Blue / Orange | Crisp light cards with bold royal-blue outlines & stripes paired with complementary vivid amber-orange buttons and active tabs |
+| `emerald_rose` | Green / Rose | Crisp light cards with bold emerald-green outlines & stripes paired with complementary vivid rose buttons and active tabs |
+
+```yaml
+server:
+  title: Dazzle
+  theme: paper
+  port: 8000
+```
+
+*(Custom `python_chart` plugins receive the active theme name in `visual["theme"]` and can call `dazzle.charts.get_chart_theme_style(visual.get("theme"))` to match.)*
+
+### Common Source Keys
 
 Every entry under `sources:` in `dashboard.yaml` accepts these common keys in addition to its source-specific settings:
 
@@ -72,7 +96,7 @@ headers:
 
 ## 2. To-Do & Checklist Sources
 
-Both `todo_markdown` and `google_tasks` share Dazzle's interactive `checklist` visual panel (add, check off, delete, filter by `All` / `Open` / `Done`, dedicated **Tag** and right-aligned **Due** columns, and click-to-sort by tag or due date while keeping tasks grouped under their original headings).
+Both `todo_markdown` and `google_tasks` share Dazzle's interactive `checklist` visual panel (add, check off, click task text to edit inline, click tags or hover `+ tag` to edit/clear tags, click any due badge or hover `+ due` to edit/clear due dates inline, delete, filter by `All` / `Open` / `Done`, dedicated **Tag** and right-aligned **Due** columns, and click-to-sort by tag or due date while keeping tasks grouped under their original headings).
 
 ### `todo_markdown` (Bidirectional Markdown Checklist)
 
@@ -80,10 +104,10 @@ Reads and edits a standard Markdown file directly—ideal for a OneDrive-synced 
 
 **Markdown syntax supported:**
 - `## Section Name` headings group tasks visually.
-- `- [ ] Task text` (open) and `- [x] Task text` (completed).
-- `#tag` inline tags (e.g., `#planning`, `#infra`).
-- `due:YYYY-MM-DD` or `@YYYY-MM-DD` due dates.
-- `done:YYYY-MM-DD` completion dates (automatically added by Dazzle when you check a task off, and removed if you uncheck it; `@done(YYYY-MM-DD)` and `✅ YYYY-MM-DD` are also recognized).
+- `- [ ] Task text` (open) and `- [x] Task text` (completed). Click any task's text in the dashboard to edit it inline (existing tags, due date, and completion stamp are preserved automatically).
+- `#tag` inline tags (e.g., `#planning`, `#infra`). Click a task's tag pills (or hover `+ tag`) to add, edit, or clear tags inline.
+- `due:YYYY-MM-DD`, `due: YYYY-MM-DD` (spaces after `due:` and case-insensitive `Due:` are allowed), or `@YYYY-MM-DD` due dates. Click a due badge (or hover `+ due` on undated rows) in the dashboard to set, change, or clear the due date directly in the Markdown file.
+- `done:YYYY-MM-DD` completion dates (automatically added by Dazzle when you check a task off, and removed if you uncheck it; `done: YYYY-MM-DD`, `@done(YYYY-MM-DD)`, and `✅ YYYY-MM-DD` are also recognized).
 
 **Completed-task aging:** By default (`completed_retention_days: 0`), a task you check off stays visible and crossed off for the rest of the calendar day it was completed, then hides automatically starting the next day (the completed line stays safely recorded in your `.md` file).
 

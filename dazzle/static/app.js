@@ -5,6 +5,8 @@
     tableState: {}, // panelId -> { query, sortCol, sortDir }
     todoFilter: {}, // panelId -> 'all' | 'open' | 'done'
     todoSort: {}, // panelId -> { col: null | 'tag' | 'due', dir: 1 | -1 }
+    editingTodo: false, // True while an inline checklist text/tag/due editor is open
+    pendingRenderAfterTodoEdit: false,
     agentState: {}, // panelId -> { selectedId, view, statusData, sessionDetail, externalItem, externalDetail }
     agentHooks: {}, // panelId -> { onEvent, onSessionsUpdated }
     pendingAgentSelection: null, // { origin: 'Managed'|'Terminal', id, item } from monitor card click
@@ -130,17 +132,49 @@
     state.panelTimers = [];
   }
 
+  /**
+   * Render the top-left dashboard title with each visible character cycling
+   * through the six bright rainbow letter classes (brand-c0 .. brand-c5).
+   *
+   * @param {HTMLElement} targetEl - Brand element to populate.
+   * @param {string} titleText - Dashboard title text (e.g. "Dazzle").
+   */
+  function renderRainbowBrand(targetEl, titleText) {
+    const text = String(titleText || "Dazzle");
+    targetEl.textContent = "";
+    targetEl.setAttribute("aria-label", text);
+    let colorIdx = 0;
+    for (const ch of text) {
+      if (/\s/.test(ch)) {
+        targetEl.appendChild(document.createTextNode(ch));
+      } else {
+        const span = document.createElement("span");
+        span.className = `brand-c${colorIdx % 6}`;
+        span.setAttribute("aria-hidden", "true");
+        span.textContent = ch;
+        targetEl.appendChild(span);
+        colorIdx += 1;
+      }
+    }
+  }
+
   /** Render topbar metadata, tabs, edit toolbar, and the currently selected grid tab. */
   function render() {
     if (window.DazzleEditor?.isDragging?.()) {
       window.DazzleEditor.markPendingRender();
       return;
     }
+    // Defer full tab re-renders while an inline checklist editor is open.
+    if (state.editingTodo) {
+      state.pendingRenderAfterTodoEdit = true;
+      return;
+    }
     const snap = state.snapshot;
     if (!snap) return;
 
+    document.documentElement.dataset.theme = snap.theme || "midnight";
     document.title = snap.title || "Dazzle";
-    els.title.textContent = snap.title || "Dazzle";
+    renderRainbowBrand(els.title, snap.title || "Dazzle");
     if (els.logoutBtn) {
       els.logoutBtn.classList.toggle("hidden", !snap.auth_enabled);
     }
@@ -422,7 +456,7 @@
         .join(" ");
       sparkHtml = `
         <svg class="kpi-sparkline" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-          <polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${coords}" />
+          <polyline fill="none" stroke="var(--accent)" stroke-width="2" points="${coords}" />
         </svg>`;
     }
 
@@ -538,7 +572,7 @@
     drawTable();
   }
 
-  /** Send a bidirectional mutation (add/toggle/edit/delete) to a writable data source. */
+  /** Send a bidirectional mutation (add/toggle/edit/set_due/set_tags/delete) to a writable source. */
   async function sendSourceAction(sourceId, action, payload) {
     const resp = await apiFetch(`/api/sources/${encodeURIComponent(sourceId)}/actions`, {
       method: "POST",
@@ -548,19 +582,21 @@
     if (!resp.ok) {
       const err = await resp.text();
       console.error("Action failed:", err);
+      return false;
     }
+    return true;
   }
 
   /**
-   * Remove inline due-date tokens (due:YYYY-MM-DD or @YYYY-MM-DD) from task text
-   * so due dates only render once via the styled badge.
+   * Remove inline due-date tokens (due:YYYY-MM-DD, due: YYYY-MM-DD, or @YYYY-MM-DD)
+   * from task text so due dates only render once via the styled badge.
    *
    * @param {string} text - Raw or cached task text.
    * @returns {string} Cleaned task text without redundant inline due tokens.
    */
   function stripDueToken(text) {
     return String(text || "")
-      .replace(/(?:^|\s)(?:due:|@)\d{4}-\d{2}-\d{2}\b/g, "")
+      .replace(/(?:^|\s)(?:due:[ \t]*|@)\d{4}-\d{2}-\d{2}\b/gi, "")
       .replace(/\s{2,}/g, " ")
       .trim();
   }
@@ -829,49 +865,393 @@
           tdCheck.appendChild(cb);
           row.appendChild(tdCheck);
 
-          const tdTask = document.createElement("td");
-          tdTask.className = "todo-col-task";
-          const textSpan = document.createElement("span");
-          textSpan.className = "todo-text";
+          /** Flush any WebSocket dashboard re-render deferred while an inline checklist editor was open. */
+          const flushDeferredRender = () => {
+            if (state.pendingRenderAfterTodoEdit) {
+              state.pendingRenderAfterTodoEdit = false;
+              render();
+            }
+          };
+
           // Strip inline due/tag tokens so they only display in their dedicated columns.
           let displayText = item.text || "";
           if (item.due) displayText = stripDueToken(displayText);
           if (Array.isArray(item.tags) && item.tags.length) {
             displayText = stripTagTokens(displayText);
           }
-          textSpan.textContent = displayText;
-          tdTask.appendChild(textSpan);
-          if (item.done && item.completed_at) {
-            const doneBadge = document.createElement("span");
-            doneBadge.className = "todo-done-date";
-            doneBadge.textContent = `done:${item.completed_at}`;
-            tdTask.appendChild(doneBadge);
-          }
+
+          const tdTask = document.createElement("td");
+          tdTask.className = "todo-col-task";
+
+          /** Render the task text span (clickable when editable) and optional completion badge. */
+          const renderTaskDisplay = () => {
+            tdTask.innerHTML = "";
+            const textSpan = document.createElement("span");
+            textSpan.className = `todo-text${editable ? " todo-text-editable" : ""}`;
+            textSpan.textContent = displayText;
+            if (editable) {
+              textSpan.tabIndex = 0;
+              textSpan.title = "Click to edit task";
+              textSpan.addEventListener("click", () => openTaskEditor());
+              textSpan.addEventListener("keydown", (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  openTaskEditor();
+                }
+              });
+            }
+            tdTask.appendChild(textSpan);
+            if (item.done && item.completed_at) {
+              const doneBadge = document.createElement("span");
+              doneBadge.className = "todo-done-date";
+              doneBadge.textContent = `done:${item.completed_at}`;
+              tdTask.appendChild(doneBadge);
+            }
+          };
+
+          /** Replace the Task cell with an inline text input preserving tags, due date, and done stamp. */
+          const openTaskEditor = () => {
+            state.editingTodo = true;
+            tdTask.innerHTML = "";
+            const textInput = document.createElement("input");
+            textInput.type = "text";
+            textInput.className = "todo-text-input";
+            textInput.value = displayText;
+            textInput.setAttribute("aria-label", "Edit task text");
+
+            let finished = false;
+            const closeWithoutSave = () => {
+              if (finished) return;
+              finished = true;
+              state.editingTodo = false;
+              renderTaskDisplay();
+              flushDeferredRender();
+            };
+
+            const commitText = async () => {
+              if (finished) return;
+              finished = true;
+              state.editingTodo = false;
+              const nextVal = textInput.value.trim();
+              if (!nextVal || nextVal === displayText) {
+                renderTaskDisplay();
+                flushDeferredRender();
+                return;
+              }
+              const prevText = displayText;
+              displayText = nextVal;
+              item.text = nextVal;
+              renderTaskDisplay();
+              const ok = await sendSourceAction(panel.source, "edit", {
+                id: item.id,
+                line_no: item.line_no,
+                text: nextVal,
+              });
+              if (!ok) {
+                displayText = prevText;
+                item.text = prevText;
+                await loadDashboard();
+                return;
+              }
+              flushDeferredRender();
+            };
+
+            textInput.addEventListener("keydown", (e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                closeWithoutSave();
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                commitText();
+              }
+            });
+            textInput.addEventListener("blur", () => commitText());
+
+            tdTask.appendChild(textInput);
+            textInput.focus();
+            textInput.setSelectionRange(textInput.value.length, textInput.value.length);
+          };
+
+          renderTaskDisplay();
           row.appendChild(tdTask);
 
           const tdTag = document.createElement("td");
           tdTag.className = "todo-col-tag";
-          if (Array.isArray(item.tags) && item.tags.length) {
-            const tagWrap = document.createElement("div");
-            tagWrap.className = "todo-tags";
-            item.tags.forEach((tag) => {
-              const tg = document.createElement("span");
-              tg.className = "todo-tag";
-              tg.textContent = `#${tag}`;
-              tagWrap.appendChild(tg);
+
+          /** Parse user-entered tag text ("#home, urgent") into normalized display tag names. */
+          const parseTagsDraft = (raw) => {
+            const out = [];
+            const seen = new Set();
+            String(raw || "")
+              .split(/[\s,]+/)
+              .forEach((tok) => {
+                const cleaned = tok.replace(/^#+/, "").trim();
+                if (!cleaned) return;
+                const low = cleaned.toLowerCase();
+                if (!seen.has(low)) {
+                  seen.add(low);
+                  out.push(cleaned);
+                }
+              });
+            return out;
+          };
+
+          /** Render tag pills (clickable when editable) or a hover "+ tag" button. */
+          const renderTagDisplay = () => {
+            tdTag.innerHTML = "";
+            const tags = Array.isArray(item.tags) ? item.tags : [];
+            if (!editable) {
+              if (tags.length) {
+                const tagWrap = document.createElement("div");
+                tagWrap.className = "todo-tags";
+                tags.forEach((tag) => {
+                  const tg = document.createElement("span");
+                  tg.className = "todo-tag";
+                  tg.textContent = `#${tag}`;
+                  tagWrap.appendChild(tg);
+                });
+                tdTag.appendChild(tagWrap);
+              }
+              return;
+            }
+            if (tags.length) {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "todo-tags-btn";
+              btn.title = "Click to edit or clear tags";
+              tags.forEach((tag) => {
+                const tg = document.createElement("span");
+                tg.className = "todo-tag";
+                tg.textContent = `#${tag}`;
+                btn.appendChild(tg);
+              });
+              btn.addEventListener("click", () => openTagEditor());
+              tdTag.appendChild(btn);
+            } else {
+              const addBtn = document.createElement("button");
+              addBtn.type = "button";
+              addBtn.className = "todo-tag-add";
+              addBtn.textContent = "+ tag";
+              addBtn.title = "Add tags (space-separated, e.g. #home #urgent)";
+              addBtn.addEventListener("click", () => openTagEditor());
+              tdTag.appendChild(addBtn);
+            }
+          };
+
+          /** Replace the Tag cell with an inline input and optional clear button. */
+          const openTagEditor = () => {
+            state.editingTodo = true;
+            tdTag.innerHTML = "";
+            const currentTags = Array.isArray(item.tags) ? item.tags : [];
+            const initialStr = currentTags.map((t) => `#${t}`).join(" ");
+
+            const wrap = document.createElement("div");
+            wrap.className = "todo-tag-editor";
+
+            const tagInput = document.createElement("input");
+            tagInput.type = "text";
+            tagInput.className = "todo-tag-input";
+            tagInput.value = initialStr;
+            tagInput.placeholder = "#tag1 #tag2";
+            tagInput.setAttribute("aria-label", `Tags for ${displayText}`);
+            wrap.appendChild(tagInput);
+
+            let finished = false;
+            const closeWithoutSave = () => {
+              if (finished) return;
+              finished = true;
+              state.editingTodo = false;
+              renderTagDisplay();
+              flushDeferredRender();
+            };
+
+            const commitTags = async (rawValue) => {
+              if (finished) return;
+              finished = true;
+              state.editingTodo = false;
+              const nextTags = parseTagsDraft(rawValue);
+              const unchanged =
+                nextTags.length === currentTags.length &&
+                nextTags.every((t, i) => t === currentTags[i]);
+              if (unchanged) {
+                renderTagDisplay();
+                flushDeferredRender();
+                return;
+              }
+              const prevTags = [...currentTags];
+              item.tags = nextTags;
+              renderTagDisplay();
+              const ok = await sendSourceAction(panel.source, "set_tags", {
+                id: item.id,
+                line_no: item.line_no,
+                tags: rawValue,
+              });
+              if (!ok) {
+                item.tags = prevTags;
+                await loadDashboard();
+                return;
+              }
+              flushDeferredRender();
+            };
+
+            if (currentTags.length) {
+              const clearBtn = document.createElement("button");
+              clearBtn.type = "button";
+              clearBtn.className = "todo-due-clear";
+              clearBtn.title = "Clear all tags";
+              clearBtn.textContent = "✕";
+              clearBtn.addEventListener("mousedown", (e) => e.preventDefault());
+              clearBtn.addEventListener("click", () => commitTags(""));
+              wrap.appendChild(clearBtn);
+            }
+
+            tagInput.addEventListener("keydown", (e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                closeWithoutSave();
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                commitTags(tagInput.value);
+              }
             });
-            tdTag.appendChild(tagWrap);
-          }
+            tagInput.addEventListener("blur", () => {
+              setTimeout(() => {
+                if (!finished && document.activeElement !== tagInput) {
+                  commitTags(tagInput.value);
+                }
+              }, 100);
+            });
+
+            tdTag.appendChild(wrap);
+            tagInput.focus();
+            tagInput.setSelectionRange(tagInput.value.length, tagInput.value.length);
+          };
+
+          renderTagDisplay();
           row.appendChild(tdTag);
 
           const tdDue = document.createElement("td");
           tdDue.className = "todo-col-due";
-          if (item.due) {
-            const due = document.createElement("span");
-            due.className = "todo-due";
-            due.textContent = item.due;
-            tdDue.appendChild(due);
-          }
+
+          /** Render the clickable due-date badge (or "+ due" trigger) inside a task's Due cell. */
+          const renderDueDisplay = () => {
+            tdDue.innerHTML = "";
+            if (!editable) {
+              if (item.due) {
+                const due = document.createElement("span");
+                due.className = "todo-due";
+                due.textContent = item.due;
+                tdDue.appendChild(due);
+              }
+              return;
+            }
+            const btn = document.createElement("button");
+            btn.type = "button";
+            if (item.due) {
+              btn.className = "todo-due todo-due-btn";
+              btn.textContent = item.due;
+              btn.title = "Click to edit or clear due date";
+            } else {
+              btn.className = "todo-due-add";
+              btn.textContent = "+ due";
+              btn.title = "Set a due date";
+            }
+            btn.addEventListener("click", () => openDueEditor());
+            tdDue.appendChild(btn);
+          };
+
+          /** Replace the Due cell with an inline native date input and optional clear button. */
+          const openDueEditor = () => {
+            state.editingTodo = true;
+            tdDue.innerHTML = "";
+            const wrap = document.createElement("div");
+            wrap.className = "todo-due-editor";
+
+            const dateInput = document.createElement("input");
+            dateInput.type = "date";
+            dateInput.className = "todo-due-input";
+            dateInput.value = item.due || "";
+            dateInput.setAttribute("aria-label", `Due date for ${displayText}`);
+            wrap.appendChild(dateInput);
+
+            let finished = false;
+            const closeWithoutSave = () => {
+              if (finished) return;
+              finished = true;
+              state.editingTodo = false;
+              renderDueDisplay();
+              flushDeferredRender();
+            };
+
+            const commitDue = async (nextVal) => {
+              if (finished) return;
+              finished = true;
+              state.editingTodo = false;
+              const normalized = nextVal && String(nextVal).trim() ? String(nextVal).trim() : null;
+              if (normalized === (item.due || null)) {
+                renderDueDisplay();
+                flushDeferredRender();
+                return;
+              }
+              const prevDue = item.due || null;
+              item.due = normalized;
+              renderDueDisplay();
+              const ok = await sendSourceAction(panel.source, "set_due", {
+                id: item.id,
+                line_no: item.line_no,
+                due: normalized,
+              });
+              if (!ok) {
+                item.due = prevDue;
+                await loadDashboard();
+                return;
+              }
+              flushDeferredRender();
+            };
+
+            if (item.due) {
+              const clearBtn = document.createElement("button");
+              clearBtn.type = "button";
+              clearBtn.className = "todo-due-clear";
+              clearBtn.title = "Clear due date";
+              clearBtn.textContent = "✕";
+              // Prevent the date input from blurring before click fires.
+              clearBtn.addEventListener("mousedown", (e) => e.preventDefault());
+              clearBtn.addEventListener("click", () => commitDue(null));
+              wrap.appendChild(clearBtn);
+            }
+
+            dateInput.addEventListener("change", () => {
+              commitDue(dateInput.value || null);
+            });
+            dateInput.addEventListener("keydown", (e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                closeWithoutSave();
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                commitDue(dateInput.value || null);
+              }
+            });
+            dateInput.addEventListener("blur", () => {
+              // Defer slightly so native picker interaction or Clear click finishes cleanly.
+              setTimeout(() => {
+                if (!finished && document.activeElement !== dateInput) {
+                  closeWithoutSave();
+                }
+              }, 120);
+            });
+
+            tdDue.appendChild(wrap);
+            dateInput.focus();
+            try {
+              dateInput.showPicker?.();
+            } catch (_err) {
+              // Ignore browsers that block showPicker() or do not support it.
+            }
+          };
+
+          renderDueDisplay();
           row.appendChild(tdDue);
 
           if (editable) {
